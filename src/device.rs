@@ -993,6 +993,7 @@ impl<Dir: EndpointDirection> Endpoint<Isochronous, Dir> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn assert_send_sync() {
     use crate::transfer::{Bulk, In, Interrupt, Out};
