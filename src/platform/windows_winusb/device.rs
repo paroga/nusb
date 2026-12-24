@@ -20,8 +20,8 @@ use windows_sys::Win32::{
     },
     Foundation::{
         GetLastError, ERROR_BAD_COMMAND, ERROR_DEVICE_NOT_CONNECTED, ERROR_FILE_NOT_FOUND,
-        ERROR_IO_PENDING, ERROR_NOT_FOUND, ERROR_NO_MORE_ITEMS, ERROR_NO_SUCH_DEVICE, FALSE,
-        HANDLE, TRUE,
+        ERROR_INVALID_PARAMETER, ERROR_IO_PENDING, ERROR_NOT_FOUND, ERROR_NO_MORE_ITEMS,
+        ERROR_NO_SUCH_DEVICE, FALSE, HANDLE, TRUE,
     },
     System::{
         Threading::{
@@ -781,6 +781,7 @@ impl WindowsInterface {
                     | ERROR_FILE_NOT_FOUND
                     | ERROR_DEVICE_NOT_CONNECTED
                     | ERROR_NO_SUCH_DEVICE => Err(TransferError::Disconnected),
+                    ERROR_INVALID_PARAMETER => Err(TransferError::InvalidArgument),
                     other => Err(TransferError::Unknown(other)),
                 };
                 notify_completion::<TransferData>(t.as_ptr());
