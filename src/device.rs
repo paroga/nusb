@@ -930,6 +930,9 @@ impl<Dir: EndpointDirection> Endpoint<Isochronous, Dir> {
     ///
     /// This is a somewhat expensive operation, so allocate the buffers once and use them repeatedly.
     ///
+    /// Platform-specific notes:
+    /// - Linux: the buffer is zero-copy if possible.
+    ///
     /// ## Panics
     /// * if `packets` is 0
     /// * if the length of all packets is greater than `u32::MAX`
@@ -953,6 +956,10 @@ impl<Dir: EndpointDirection> Endpoint<Isochronous, Dir> {
     ///
     /// This is implied for the first transfer on the endpoint, and after
     /// [`cancel_all`][`Self::cancel_all`].
+    ///
+    /// Platform-specific notes:
+    /// - Linux: if only some packets are too late, only those fail. A transfer submitted when none is
+    ///   pending may start a new stream instead of failing.
     pub fn begin(&mut self) {
         self.backend.begin_iso()
     }

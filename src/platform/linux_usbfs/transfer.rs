@@ -11,18 +11,22 @@ use rustix::io::Errno;
 use crate::{
     descriptors::TransferType,
     transfer::{
-        internal::Pending, Allocator, Buffer, Completion, ControlIn, ControlOut, Direction,
-        TransferError, SETUP_PACKET_SIZE,
+        internal::Pending, iso::IsoPacket, Allocator, Buffer, Completion, ControlIn, ControlOut,
+        Direction, IsoBuffer, IsoCompletion, TransferError, SETUP_PACKET_SIZE,
     },
 };
 
 use super::{
     errno_to_transfer_error,
     usbfs::{
-        IsoPacketDesc, Urb, USBDEVFS_URB_TYPE_BULK, USBDEVFS_URB_TYPE_CONTROL,
-        USBDEVFS_URB_TYPE_INTERRUPT, USBDEVFS_URB_TYPE_ISO,
+        IsoPacketDesc, Urb, USBDEVFS_URB_ISO_ASAP, USBDEVFS_URB_TYPE_BULK,
+        USBDEVFS_URB_TYPE_CONTROL, USBDEVFS_URB_TYPE_INTERRUPT, USBDEVFS_URB_TYPE_ISO,
     },
 };
+
+/// The status the kernel gives to isochronous packets before they are executed. Also set before
+/// submitting, so that it remains if the kernel rejects the transfer.
+const ISO_PACKET_NOT_EXECUTED: u32 = -Errno::XDEV.raw_os_error() as u32;
 
 /// Linux-specific transfer state.
 ///
@@ -32,8 +36,10 @@ use super::{
 /// `iso_packet_desc` array.
 pub struct TransferData {
     urb: *mut Urb,
-    /// Number of `iso_packet_desc` allocated behind `urb`
+    /// Number of `iso_packet_desc` allocated behind `urb`, which may be more than `packets`
     iso_capacity: usize,
+    /// The packets of an isochronous transfer
+    packets: Vec<IsoPacket>,
     capacity: u32,
     allocator: Allocator,
     pub(crate) deadline: Option<Instant>,
@@ -72,6 +78,7 @@ impl TransferData {
                 0,
             ),
             iso_capacity: 0,
+            packets: Vec::new(),
             capacity: 0,
             allocator: Allocator::Default,
             deadline: None,
@@ -108,6 +115,28 @@ impl TransferData {
         self.allocator = buf.allocator;
     }
 
+    /// Set the buffer of an isochronous transfer, which starts a new stream with `begin`.
+    pub fn set_iso_buffer(&mut self, buf: IsoBuffer, begin: bool) {
+        let IsoBuffer { data, packets, .. } = buf;
+        if packets.len() > self.iso_capacity {
+            let urb = alloc_urb(unsafe { self.urb.read() }, packets.len());
+            unsafe { free_urb(self.urb, self.iso_capacity) };
+            self.urb = urb;
+            self.iso_capacity = packets.len();
+        }
+        for (desc, p) in self.iso_packets().zip(&packets) {
+            *desc = IsoPacketDesc {
+                length: p.requested_len,
+                actual_length: 0,
+                status: ISO_PACKET_NOT_EXECUTED,
+            };
+        }
+        self.urb_mut().number_of_packets_or_stream_id = packets.len() as u32;
+        self.urb_mut().flags = if begin { USBDEVFS_URB_ISO_ASAP } else { 0 };
+        self.set_buffer(data);
+        self.packets = packets;
+    }
+
     pub fn take_completion(&mut self) -> Completion {
         let status = self.status();
         let requested_len = self.urb().buffer_length as u32;
@@ -134,6 +163,25 @@ impl TransferData {
                 capacity,
                 allocator,
             },
+        }
+    }
+
+    pub fn take_iso_completion(&mut self) -> IsoCompletion {
+        let Completion { buffer, status, .. } = self.take_completion();
+
+        let mut packets = mem::take(&mut self.packets);
+        for (p, desc) in packets.iter_mut().zip(self.iso_packets()) {
+            p.actual_len = desc.actual_length;
+            p.status = match status {
+                // The transfer was rejected or cancelled before this packet.
+                Err(e) if desc.status == ISO_PACKET_NOT_EXECUTED => Err(e),
+                _ => status_to_result(desc.status as i32),
+            };
+        }
+
+        IsoCompletion {
+            buffer: IsoBuffer::from_transfer(buffer, packets),
+            status,
         }
     }
 
@@ -169,7 +217,6 @@ impl TransferData {
         }
     }
 
-    #[allow(dead_code)]
     #[inline]
     fn iso_packets(&mut self) -> impl ExactSizeIterator<Item = &mut IsoPacketDesc> {
         // SAFETY: `urb` is allocated with `iso_capacity` initialized descriptors behind it.
@@ -235,4 +282,135 @@ fn alloc_urb(urb: Urb, packets: usize) -> *mut Urb {
 /// SAFETY: `urb` must be from `alloc_urb` with the same `packets`, and not be pending.
 unsafe fn free_urb(urb: *mut Urb, packets: usize) {
     unsafe { alloc::dealloc(urb.cast(), urb_layout(packets)) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Set the actual length and status of the first packets, as the kernel does.
+    fn complete_packets(t: &mut TransferData, results: &[(u32, i32)]) {
+        for (p, &(actual_length, status)) in t.iso_packets().zip(results) {
+            p.actual_length = actual_length;
+            p.status = status as u32;
+        }
+    }
+
+    const EPROTO: i32 = -71;
+
+    fn iso_buffer(packets: usize, packet_len: usize) -> IsoBuffer {
+        IsoBuffer::new(Buffer::new(packets * packet_len), packets, packet_len)
+    }
+
+    #[test]
+    fn iso_completion() {
+        let mut t = TransferData::new(0x81, TransferType::Isochronous);
+        for packets in [2, 4, 4, 1] {
+            let mut buf = iso_buffer(packets, 8);
+            // Also when reusing the buffer
+            for value in [7, 9] {
+                t.set_iso_buffer(buf, true);
+                assert_eq!(t.urb().number_of_packets_or_stream_id, packets as u32);
+                assert_eq!(t.urb().buffer_length, 8 * packets as i32);
+                unsafe { t.urb().buffer.write_bytes(value, 8 * packets) };
+
+                let mut results = vec![(3, 0); packets - 1];
+                results.push((3, EPROTO));
+                complete_packets(&mut t, &results);
+                t.urb_mut().actual_length = 3 * packets as i32;
+
+                let c = t.take_iso_completion();
+                let data = [value; 3];
+                let mut expected = vec![Ok(&data[..]); packets - 1];
+                expected.push(Err(TransferError::Fault));
+                assert!(c.buffer.packets().eq(expected));
+                buf = c.buffer;
+            }
+        }
+        // Nothing received
+        t.set_iso_buffer(iso_buffer(2, 8), true);
+        complete_packets(&mut t, &[(0, 0), (0, 0)]);
+        let c = t.take_iso_completion();
+        assert!(c.buffer.packets().eq([Ok(&[][..]); 2]));
+    }
+
+    #[test]
+    fn iso_completion_out() {
+        let mut t = TransferData::new(0x01, TransferType::Isochronous);
+        let lens = [2, 0, 3, 1];
+        let mut buf = iso_buffer(2, 8);
+        buf.set_packet_lens(lens);
+        for (p, value) in buf.packets_mut().zip(1..) {
+            p.fill(value);
+        }
+        t.set_iso_buffer(buf, true);
+        assert_eq!(t.urb().number_of_packets_or_stream_id, 4);
+        assert_eq!(t.urb().buffer_length, 6);
+        assert!(t.iso_packets().map(|p| p.length as usize).eq(lens));
+        complete_packets(&mut t, &[(2, 0), (0, 0), (3, 0), (1, EPROTO)]);
+        t.urb_mut().actual_length = 5;
+        let mut c = t.take_iso_completion();
+        assert!(c.buffer.packets().eq([
+            Ok(&[1; 2][..]),
+            Ok(&[][..]),
+            Ok(&[3; 3][..]),
+            Err(TransferError::Fault)
+        ]));
+        // Can use the whole buffer again
+        c.buffer.set_packet_lens([8, 8]);
+    }
+
+    #[test]
+    fn iso_begin() {
+        let mut t = TransferData::new(0x81, TransferType::Isochronous);
+        for (begin, flags) in [(true, USBDEVFS_URB_ISO_ASAP), (false, 0)] {
+            t.set_iso_buffer(iso_buffer(2, 8), begin);
+            assert_eq!(t.urb().flags, flags);
+            t.take_iso_completion();
+        }
+    }
+
+    #[test]
+    fn iso_drop_pending() {
+        let mut t = TransferData::new(0x81, TransferType::Isochronous);
+        t.set_iso_buffer(iso_buffer(2, 8), true);
+    }
+
+    #[test]
+    fn iso_not_executed() {
+        for endpoint in [0x81, 0x01] {
+            let mut t = TransferData::new(endpoint, TransferType::Isochronous);
+
+            // Rejected by the kernel: no packet was executed.
+            t.set_iso_buffer(iso_buffer(2, 8), true);
+            t.urb_mut().status = Errno::INVAL.raw_os_error();
+            let c = t.take_iso_completion();
+            assert_eq!(c.status, Err(TransferError::InvalidArgument));
+            let error = Err(TransferError::InvalidArgument);
+            assert!(c.buffer.packets().eq([error; 2]));
+
+            // Cancelled after the first packet.
+            t.set_iso_buffer(iso_buffer(2, 8), true);
+            complete_packets(&mut t, &[(8, 0)]);
+            t.urb_mut().actual_length = 8;
+            t.urb_mut().status = -Errno::NOENT.raw_os_error();
+            let c = t.take_iso_completion();
+            let error = Err(TransferError::Cancelled);
+            assert!(c.buffer.packets().eq([Ok(&[0; 8][..]), error]));
+
+            // The host controller missed the interval of the second packet.
+            t.set_iso_buffer(iso_buffer(2, 8), true);
+            complete_packets(&mut t, &[(8, 0)]);
+            t.urb_mut().actual_length = 8;
+            t.urb_mut().status = 0;
+            let c = t.take_iso_completion();
+            assert_eq!(c.status, Ok(()));
+            assert_eq!(
+                c.buffer.packets().last(),
+                Some(Err(TransferError::Unknown(
+                    Errno::XDEV.raw_os_error() as u32
+                )))
+            );
+        }
+    }
 }

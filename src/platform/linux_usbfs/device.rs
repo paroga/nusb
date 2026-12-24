@@ -3,7 +3,7 @@ use std::{
     ffi::c_void,
     fs::File,
     io::{Read, Seek},
-    mem::ManuallyDrop,
+    mem::{self, ManuallyDrop},
     sync::{
         atomic::{AtomicU8, Ordering},
         Arc, Mutex, MutexGuard, Weak,
@@ -697,13 +697,6 @@ impl LinuxInterface {
         self: &Arc<Self>,
         descriptor: EndpointDescriptor,
     ) -> Result<LinuxEndpoint, Error> {
-        if descriptor.transfer_type() == crate::descriptors::TransferType::Isochronous {
-            return Err(Error::new(
-                ErrorKind::Unsupported,
-                "isochronous transfers are not supported on this platform",
-            ));
-        }
-
         let address = descriptor.address();
         let ep_type = descriptor.transfer_type();
         let max_packet_size = descriptor.max_packet_size();
@@ -724,6 +717,7 @@ impl LinuxInterface {
             }),
             max_packet_size,
             pending: VecDeque::new(),
+            begin_iso: true,
             idle_transfer: None,
         })
     }
@@ -767,6 +761,9 @@ pub(crate) struct LinuxEndpoint {
     /// A queue of pending transfers, expected to complete in order
     pending: VecDeque<Pending<super::TransferData>>,
 
+    /// Start a new stream with the next isochronous transfer
+    begin_iso: bool,
+
     idle_transfer: Option<Idle<TransferData>>,
 }
 
@@ -787,6 +784,8 @@ impl LinuxEndpoint {
     }
 
     pub(crate) fn cancel_all(&mut self) {
+        self.begin_iso = true;
+
         // Cancel transfers in reverse order to ensure subsequent transfers
         // can't complete out of order while we're going through them.
         for transfer in self.pending.iter_mut().rev() {
@@ -810,10 +809,15 @@ impl LinuxEndpoint {
             .push_back(self.inner.interface.device.submit(transfer));
     }
 
-    pub(crate) fn begin_iso(&mut self) {}
+    pub(crate) fn begin_iso(&mut self) {
+        self.begin_iso = true;
+    }
 
-    pub(crate) fn submit_iso(&mut self, buffer: IsoBuffer) {
-        self.submit_err(buffer.data, TransferError::InvalidArgument)
+    pub(crate) fn submit_iso(&mut self, data: IsoBuffer) {
+        let mut transfer = self.get_transfer();
+        transfer.set_iso_buffer(data, mem::take(&mut self.begin_iso));
+        self.pending
+            .push_back(self.inner.interface.device.submit(transfer));
     }
 
     pub(crate) fn submit_err(&mut self, data: Buffer, error: TransferError) {
@@ -824,10 +828,10 @@ impl LinuxEndpoint {
         self.pending.push_back(transfer.simulate_complete());
     }
 
-    pub(crate) fn poll_next_complete(&mut self, cx: &mut Context) -> Poll<Completion> {
+    fn poll_next<T>(&mut self, cx: &mut Context, take: impl Fn(&mut TransferData) -> T) -> Poll<T> {
         self.inner.notify.subscribe(cx);
         if let Some(mut transfer) = take_completed_from_queue(&mut self.pending) {
-            let completion = transfer.take_completion();
+            let completion = take(&mut transfer);
             self.idle_transfer = Some(transfer);
             Poll::Ready(completion)
         } else {
@@ -835,28 +839,34 @@ impl LinuxEndpoint {
         }
     }
 
-    pub(crate) fn poll_next_iso_complete(&mut self, cx: &mut Context) -> Poll<IsoCompletion> {
-        self.poll_next_complete(cx).map(|c| IsoCompletion {
-            buffer: IsoBuffer::from_transfer(c.buffer, Vec::new()),
-            status: c.status,
-        })
+    pub(crate) fn poll_next_complete(&mut self, cx: &mut Context) -> Poll<Completion> {
+        self.poll_next(cx, TransferData::take_completion)
     }
 
-    pub(crate) fn wait_next_complete(&mut self, timeout: Duration) -> Option<Completion> {
+    pub(crate) fn poll_next_iso_complete(&mut self, cx: &mut Context) -> Poll<IsoCompletion> {
+        self.poll_next(cx, TransferData::take_iso_completion)
+    }
+
+    fn wait_next<T>(
+        &mut self,
+        timeout: Duration,
+        take: impl Fn(&mut TransferData) -> T,
+    ) -> Option<T> {
         self.inner.notify.wait_timeout(timeout, || {
             take_completed_from_queue(&mut self.pending).map(|mut transfer| {
-                let completion = transfer.take_completion();
+                let completion = take(&mut transfer);
                 self.idle_transfer = Some(transfer);
                 completion
             })
         })
     }
 
+    pub(crate) fn wait_next_complete(&mut self, timeout: Duration) -> Option<Completion> {
+        self.wait_next(timeout, TransferData::take_completion)
+    }
+
     pub(crate) fn wait_next_iso_complete(&mut self, timeout: Duration) -> Option<IsoCompletion> {
-        self.wait_next_complete(timeout).map(|c| IsoCompletion {
-            buffer: IsoBuffer::from_transfer(c.buffer, Vec::new()),
-            status: c.status,
-        })
+        self.wait_next(timeout, TransferData::take_iso_completion)
     }
 
     pub(crate) fn clear_halt(&self) -> impl MaybeFuture<Output = Result<(), Error>> + use<> {

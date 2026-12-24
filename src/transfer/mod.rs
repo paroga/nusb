@@ -136,6 +136,9 @@ impl EndpointType for Interrupt {
 impl BulkOrInterrupt for Interrupt {}
 
 /// Type-level endpoint type: Isochronous
+///
+/// Platform-specific notes:
+/// - Linux and Android: a transfer is limited to 128 packets.
 pub enum Isochronous {}
 impl private::Sealed for Isochronous {}
 impl EndpointType for Isochronous {
