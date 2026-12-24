@@ -32,6 +32,7 @@ use super::{
     iokit::call_iokit_function,
     iokit_c::IOUSBDevRequestTO,
     iokit_usb::{IoKitDevice, IoKitInterface},
+    transfer::iso_frame_span,
     TransferData,
 };
 
@@ -447,13 +448,6 @@ impl MacInterface {
         self: &Arc<Self>,
         descriptor: EndpointDescriptor,
     ) -> Result<MacEndpoint, Error> {
-        if descriptor.transfer_type() == crate::descriptors::TransferType::Isochronous {
-            return Err(Error::new(
-                ErrorKind::Unsupported,
-                "isochronous transfers are not supported on this platform",
-            ));
-        }
-
         let address = descriptor.address();
         let max_packet_size = descriptor.max_packet_size();
 
@@ -480,6 +474,8 @@ impl MacInterface {
                 notify: Notify::new(),
             }),
             max_packet_size,
+            interval: descriptor.interval(),
+            next_iso_frame: None,
             pending: VecDeque::new(),
             idle_transfer: None,
         })
@@ -515,6 +511,12 @@ pub(crate) struct MacEndpoint {
     inner: Arc<EndpointInner>,
     pub(crate) max_packet_size: usize,
 
+    /// `bInterval` of the endpoint descriptor
+    interval: u8,
+
+    /// The bus frame following the last isochronous transfer, or `None` to start a new stream
+    next_iso_frame: Option<u64>,
+
     /// A queue of pending transfers, expected to complete in order
     pending: VecDeque<Pending<TransferData>>,
 
@@ -538,6 +540,7 @@ impl MacEndpoint {
     }
 
     pub(crate) fn cancel_all(&mut self) {
+        self.next_iso_frame = None;
         let r = unsafe {
             call_iokit_function!(
                 self.inner.interface.interface.raw,
@@ -613,10 +616,71 @@ impl MacEndpoint {
         self.pending.push_back(transfer);
     }
 
-    pub(crate) fn begin_iso(&mut self) {}
+    pub(crate) fn begin_iso(&mut self) {
+        self.next_iso_frame = None;
+    }
+
+    /// Get the bus frame to start an isochronous transfer at, and the one following it.
+    fn schedule_iso(&self, transfer: &TransferData) -> Result<(u64, u64), IOReturn> {
+        /// Start a new stream this far ahead of the current frame, so that it isn't too late.
+        const FRAME_LEAD: u64 = 4;
+
+        let intf = &self.inner.interface;
+        let span = intf
+            .device
+            .speed()
+            .filter(|_| transfer.iso_packets_fit())
+            .and_then(|speed| iso_frame_span(speed, self.interval, transfer.iso_frames.len()))
+            .ok_or(io_kit_sys::ret::kIOReturnBadArgument)?;
+        let start = match self.next_iso_frame {
+            Some(frame) => frame,
+            None => intf.interface.get_bus_frame_number()? + FRAME_LEAD,
+        };
+        Ok((start, start + span))
+    }
 
     pub(crate) fn submit_iso(&mut self, buffer: IsoBuffer) {
-        self.submit_err(buffer.data, TransferError::InvalidArgument)
+        let endpoint = self.inner.address;
+        let dir = Direction::from_address(endpoint);
+
+        let mut transfer = self.get_transfer();
+        transfer.put_iso_buffer(buffer, dir);
+
+        let start = match self.schedule_iso(&transfer) {
+            Ok((start, next)) => {
+                // Also if submitting it fails, as the next transfer may not be too late.
+                self.next_iso_frame = Some(next);
+                start
+            }
+            Err(e) => {
+                error!("Failed to schedule isochronous transfer on endpoint {endpoint:02X}: {e:x}");
+                transfer.status = e;
+                self.pending.push_back(transfer.simulate_complete());
+                return;
+            }
+        };
+
+        let count = transfer.iso_frames.len() as u32;
+        debug!("Submit {count} packets on endpoint {endpoint:02X} at frame {start}");
+
+        let intf = self.inner.interface.interface.raw;
+        let pipe_ref = self.inner.pipe_ref;
+        let buf = transfer.buf as *mut c_void;
+        let frames = transfer.iso_frames.as_mut_ptr();
+        let callback = Some(iso_transfer_callback as _);
+
+        self.submit_with(transfer, |refcon| unsafe {
+            match dir {
+                Direction::Out => call_iokit_function!(
+                    intf,
+                    WriteIsochPipeAsync(pipe_ref, buf, start, count, frames, callback, refcon)
+                ),
+                Direction::In => call_iokit_function!(
+                    intf,
+                    ReadIsochPipeAsync(pipe_ref, buf, start, count, frames, callback, refcon)
+                ),
+            }
+        });
     }
 
     pub(crate) fn submit_err(&mut self, buffer: Buffer, err: TransferError) {
@@ -626,11 +690,15 @@ impl MacEndpoint {
         self.pending.push_back(transfer.simulate_complete());
     }
 
-    pub(crate) fn poll_next_complete(&mut self, cx: &mut Context) -> Poll<Completion> {
+    fn poll_next<T>(
+        &mut self,
+        cx: &mut Context,
+        take: unsafe fn(&mut TransferData, Direction) -> T,
+    ) -> Poll<T> {
         self.inner.notify.subscribe(cx);
         if let Some(mut transfer) = take_completed_from_queue(&mut self.pending) {
             let dir = Direction::from_address(self.inner.address);
-            let completion = unsafe { transfer.take_completion(dir) };
+            let completion = unsafe { take(&mut transfer, dir) };
             self.idle_transfer = Some(transfer);
             Poll::Ready(completion)
         } else {
@@ -638,29 +706,35 @@ impl MacEndpoint {
         }
     }
 
-    pub(crate) fn poll_next_iso_complete(&mut self, cx: &mut Context) -> Poll<IsoCompletion> {
-        self.poll_next_complete(cx).map(|c| IsoCompletion {
-            buffer: IsoBuffer::from_transfer(c.buffer, Vec::new()),
-            status: c.status,
-        })
+    pub(crate) fn poll_next_complete(&mut self, cx: &mut Context) -> Poll<Completion> {
+        self.poll_next(cx, TransferData::take_completion)
     }
 
-    pub(crate) fn wait_next_complete(&mut self, timeout: Duration) -> Option<Completion> {
+    pub(crate) fn poll_next_iso_complete(&mut self, cx: &mut Context) -> Poll<IsoCompletion> {
+        self.poll_next(cx, TransferData::take_iso_completion)
+    }
+
+    fn wait_next<T>(
+        &mut self,
+        timeout: Duration,
+        take: unsafe fn(&mut TransferData, Direction) -> T,
+    ) -> Option<T> {
         self.inner.notify.wait_timeout(timeout, || {
             take_completed_from_queue(&mut self.pending).map(|mut transfer| {
                 let dir = Direction::from_address(self.inner.address);
-                let completion = unsafe { transfer.take_completion(dir) };
+                let completion = unsafe { take(&mut transfer, dir) };
                 self.idle_transfer = Some(transfer);
                 completion
             })
         })
     }
 
+    pub(crate) fn wait_next_complete(&mut self, timeout: Duration) -> Option<Completion> {
+        self.wait_next(timeout, TransferData::take_completion)
+    }
+
     pub(crate) fn wait_next_iso_complete(&mut self, timeout: Duration) -> Option<IsoCompletion> {
-        self.wait_next_complete(timeout).map(|c| IsoCompletion {
-            buffer: IsoBuffer::from_transfer(c.buffer, Vec::new()),
-            status: c.status,
-        })
+        self.wait_next(timeout, TransferData::take_iso_completion)
     }
 
     pub(crate) fn clear_halt(&mut self) -> impl MaybeFuture<Output = Result<(), Error>> + use<> {
@@ -715,6 +789,16 @@ extern "C" fn transfer_callback(refcon: *mut c_void, result: IOReturn, len: *mut
 
     unsafe {
         (*transfer).actual_len = len;
+        (*transfer).status = result;
+        notify_completion::<TransferData>(transfer)
+    }
+}
+
+extern "C" fn iso_transfer_callback(refcon: *mut c_void, result: IOReturn, _frames: *mut c_void) {
+    let transfer: *mut TransferData = refcon.cast();
+    debug!("Completion for isochronous transfer {transfer:?}, status={result:x}");
+
+    unsafe {
         (*transfer).status = result;
         notify_completion::<TransferData>(transfer)
     }
