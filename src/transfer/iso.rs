@@ -23,6 +23,10 @@ pub(crate) struct IsoPacket {
 ///
 /// * For IN transfers, get the received data of each packet from [`packets`][`Self::packets`].
 pub struct IsoBuffer {
+    /// The registration of `data`, or the error for submitting the buffer if that failed.
+    // Dropped before `data`, which must not be freed while registered.
+    #[cfg(target_os = "windows")]
+    pub(crate) registration: Result<crate::platform::IsoRegistration, TransferError>,
     /// The space of all packets, without gaps. Always initialized up to its capacity, and `len` and
     /// `requested_len` are the sum of the `requested_len` of the packets.
     pub(crate) data: Buffer,
@@ -41,7 +45,12 @@ impl IsoBuffer {
     /// Put the buffer back together after a transfer of its `data`.
     pub(crate) fn from_transfer(mut data: Buffer, packets: Vec<IsoPacket>) -> IsoBuffer {
         data.len = data.requested_len;
-        IsoBuffer { data, packets }
+        IsoBuffer {
+            #[cfg(target_os = "windows")]
+            registration: Err(TransferError::InvalidArgument), // replaced by the caller
+            data,
+            packets,
+        }
     }
 
     /// Change the number of packets and the length of each, e.g. for a sample rate that isn't a

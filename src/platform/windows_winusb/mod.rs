@@ -4,11 +4,15 @@ use std::num::NonZeroU32;
 pub use enumeration::{list_buses, list_devices, StringDescriptorRef};
 
 mod device;
+pub(crate) use device::IsoRegistration;
 pub(crate) use device::WindowsDevice as Device;
 pub(crate) use device::WindowsEndpoint as Endpoint;
 pub(crate) use device::WindowsInterface as Interface;
 
 mod transfer;
+
+#[cfg_attr(target_vendor = "win7", path = "iso_win7.rs")]
+mod iso;
 
 mod cfgmgr32;
 mod hub;

@@ -932,6 +932,8 @@ impl<Dir: EndpointDirection> Endpoint<Isochronous, Dir> {
     ///
     /// Platform-specific notes:
     /// - Linux: the buffer is zero-copy if possible.
+    /// - Windows: the buffer is registered with the endpoint, which remains in use until all of its
+    ///   buffers are dropped. Submitting it to another endpoint registers it there instead.
     ///
     /// ## Panics
     /// * if `packets` is 0
@@ -946,7 +948,15 @@ impl<Dir: EndpointDirection> Endpoint<Isochronous, Dir> {
             }
         }
 
-        IsoBuffer::new(Buffer::new(len), packets, packet_len)
+        let buffer = IsoBuffer::new(Buffer::new(len), packets, packet_len);
+
+        #[cfg(target_os = "windows")]
+        let buffer = IsoBuffer {
+            registration: self.backend.register_iso(&buffer.data),
+            ..buffer
+        };
+
+        buffer
     }
 
     /// Start a new stream with the next transfer, in the first interval that isn't too soon.
@@ -960,6 +970,7 @@ impl<Dir: EndpointDirection> Endpoint<Isochronous, Dir> {
     /// Platform-specific notes:
     /// - Linux: if only some packets are too late, only those fail. A transfer submitted when none is
     ///   pending may start a new stream instead of failing.
+    /// - Windows: once a transfer failed, all following ones fail until this is called.
     /// - WebUSB: this has no effect, as the browser decides when transfers start.
     pub fn begin(&mut self) {
         self.backend.begin_iso()

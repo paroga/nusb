@@ -139,7 +139,10 @@ impl BulkOrInterrupt for Interrupt {}
 ///
 /// Platform-specific notes:
 /// - Linux and Android: a transfer is limited to 128 packets.
-/// - macOS: a transfer must cover a multiple of 1 ms, e.g. 8 packets for a high-speed
+/// - Windows: requires Windows 8.1. Every packet must be exactly as long as the endpoint allows, so
+///   OUT packets of varying length are not supported, and all OUT packets have the status of the
+///   transfer.
+/// - Windows and macOS: a transfer must cover a multiple of 1 ms, e.g. 8 packets for a high-speed
 ///   endpoint with an interval of one microframe.
 /// - macOS: packets are limited to 65535 bytes.
 /// - WebUSB: transfers can't be cancelled.

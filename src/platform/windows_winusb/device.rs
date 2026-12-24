@@ -35,8 +35,8 @@ use windows_sys::Win32::{
 use crate::{
     bitset::EndpointBitSet,
     descriptors::{
-        ConfigurationDescriptor, DeviceDescriptor, EndpointDescriptor, DESCRIPTOR_LEN_DEVICE,
-        DESCRIPTOR_TYPE_CONFIGURATION,
+        ConfigurationDescriptor, DeviceDescriptor, EndpointDescriptor, TransferType,
+        DESCRIPTOR_LEN_DEVICE, DESCRIPTOR_TYPE_CONFIGURATION,
     },
     maybe_future::{blocking::Blocking, Ready},
     transfer::{
@@ -54,6 +54,7 @@ use super::{
         find_usbccgp_child, get_driver_name, get_usbccgp_winusb_device_path, get_winusb_device_path,
     },
     hub::HubPort,
+    iso::{self, RegisteredBuffer},
     threadpool::Timer,
     transfer::{transfer_error_from_win32, TransferData},
     util::{create_file, raw_handle, WCStr},
@@ -613,15 +614,14 @@ impl WindowsInterface {
         self: &Arc<Self>,
         descriptor: EndpointDescriptor,
     ) -> Result<WindowsEndpoint, Error> {
-        if descriptor.transfer_type() == crate::descriptors::TransferType::Isochronous {
-            return Err(Error::new(
-                ErrorKind::Unsupported,
-                "isochronous transfers are not supported on this platform",
-            ));
-        }
-
         let address = descriptor.address();
         let max_packet_size = descriptor.max_packet_size();
+        let iso_packet_len = match descriptor.transfer_type() {
+            TransferType::Isochronous => {
+                iso::max_bytes_per_interval(self.winusb_handle, self.get_alt_setting(), address)?
+            }
+            _ => 0,
+        };
 
         let mut state = self.state.lock().unwrap();
 
@@ -654,6 +654,8 @@ impl WindowsInterface {
                 notify: Notify::new(),
             }),
             max_packet_size,
+            iso_packet_len,
+            begin_iso: true,
             pending: VecDeque::new(),
             idle_transfer: None,
         })
@@ -697,6 +699,38 @@ impl WindowsInterface {
                 }
                 Direction::In => {
                     WinUsb_ReadPipe(handle, endpoint, buf, len, null_mut(), overlapped)
+                }
+            }
+        })
+    }
+
+    /// Submit a transfer with an `iso_registration`.
+    ///
+    /// With `continue_stream`, the transfer directly follows the previous one, or fails if it is
+    /// too late for that. Otherwise, there is a gap of a few frames before it.
+    fn submit_iso(
+        &self,
+        mut t: Idle<TransferData>,
+        continue_stream: bool,
+    ) -> Pending<TransferData> {
+        let endpoint = t.endpoint;
+        let len = t.requested_len;
+        let Some(Ok(registration)) = &t.iso_registration else {
+            unreachable!("submitting an unregistered buffer");
+        };
+        let buf = registration.buffer.handle();
+        let packets = t.iso_packets.as_mut_ptr();
+        let packet_count = t.iso_packets.len() as u32;
+
+        debug!(
+            "Submit {packet_count} packets on endpoint {endpoint:02X}, continue: {continue_stream}"
+        );
+
+        self.submit_with(t, |overlapped| unsafe {
+            match Direction::from_address(endpoint) {
+                Direction::Out => iso::write(buf, len, continue_stream, overlapped),
+                Direction::In => {
+                    iso::read(buf, len, continue_stream, packets, packet_count, overlapped)
                 }
             }
         })
@@ -836,6 +870,12 @@ pub(crate) struct WindowsEndpoint {
 
     pub(crate) max_packet_size: usize,
 
+    /// The length WinUSB requires for isochronous packets
+    iso_packet_len: u32,
+
+    /// Start a new stream with the next isochronous transfer
+    begin_iso: bool,
+
     /// A queue of pending transfers, expected to complete in order
     pending: VecDeque<Pending<TransferData>>,
 
@@ -848,6 +888,13 @@ struct EndpointInner {
     notify: Notify,
 }
 
+/// The registration of the data of an [`IsoBuffer`] with an endpoint.
+pub(crate) struct IsoRegistration {
+    // Dropped before `endpoint`, as that keeps the interface handle open.
+    buffer: RegisteredBuffer,
+    endpoint: Arc<EndpointInner>,
+}
+
 impl WindowsEndpoint {
     pub(crate) fn endpoint_address(&self) -> u8 {
         self.inner.address
@@ -858,6 +905,8 @@ impl WindowsEndpoint {
     }
 
     pub(crate) fn cancel_all(&mut self) {
+        self.begin_iso = true;
+
         // Cancel transfers in reverse order to ensure subsequent transfers
         // can't complete out of order while we're going through them.
         for transfer in self.pending.iter_mut().rev() {
@@ -886,10 +935,63 @@ impl WindowsEndpoint {
         self.pending.push_back(t);
     }
 
-    pub(crate) fn begin_iso(&mut self) {}
+    pub(crate) fn begin_iso(&mut self) {
+        self.begin_iso = true;
+    }
 
-    pub(crate) fn submit_iso(&mut self, buffer: IsoBuffer) {
-        self.submit_err(buffer.data, TransferError::InvalidArgument)
+    pub(crate) fn submit_iso(&mut self, mut buffer: IsoBuffer) {
+        if let Ok(r) = &buffer.registration {
+            if !Arc::ptr_eq(&r.endpoint, &self.inner) {
+                buffer.registration = self.register_iso(&buffer.data);
+            }
+        }
+        let result = match buffer.registration {
+            Ok(_) => self.check_iso_packets(&buffer),
+            Err(e) => Err(e),
+        };
+        let mut t = self.get_transfer();
+        t.set_iso_buffer(buffer);
+        let t = match result {
+            Ok(()) => {
+                let continue_stream = !mem::take(&mut self.begin_iso);
+                self.inner.interface.submit_iso(t, continue_stream)
+            }
+            Err(e) => {
+                t.error = Err(e);
+                t.simulate_complete()
+            }
+        };
+        self.pending.push_back(t);
+    }
+
+    /// Check whether WinUSB supports the packets.
+    fn check_iso_packets(&self, buffer: &IsoBuffer) -> Result<(), TransferError> {
+        let endpoint = self.inner.address;
+        let len = self.iso_packet_len;
+        if buffer.packets.iter().any(|p| p.requested_len != len) {
+            error!("WinUSB requires isochronous packets of {len} bytes on endpoint {endpoint:02X}");
+            return Err(TransferError::InvalidArgument);
+        }
+        Ok(())
+    }
+
+    /// Register the data of an [`IsoBuffer`], which must drop the registration before the data.
+    pub(crate) fn register_iso(&self, data: &Buffer) -> Result<IsoRegistration, TransferError> {
+        let endpoint = self.inner.address;
+        let winusb_handle = self.inner.interface.winusb_handle;
+        // SAFETY: `IsoBuffer` and `TransferData` drop the registration before the data
+        let buffer =
+            unsafe { RegisteredBuffer::register(winusb_handle, endpoint, data.ptr, data.capacity) }
+                .map_err(|e| {
+                    error!("Failed to register isochronous buffer: error {e:x}");
+                    transfer_error_from_win32(e)
+                        .err()
+                        .unwrap_or(TransferError::Unknown(e))
+                })?;
+        Ok(IsoRegistration {
+            buffer,
+            endpoint: self.inner.clone(),
+        })
     }
 
     pub(crate) fn submit_err(&mut self, buffer: Buffer, err: TransferError) {
@@ -898,10 +1000,10 @@ impl WindowsEndpoint {
         self.pending.push_back(t.simulate_complete());
     }
 
-    pub(crate) fn poll_next_complete(&mut self, cx: &mut Context) -> Poll<Completion> {
+    fn poll_next<T>(&mut self, cx: &mut Context, take: impl Fn(&mut TransferData) -> T) -> Poll<T> {
         self.inner.notify.subscribe(cx);
         if let Some(mut transfer) = take_completed_from_queue(&mut self.pending) {
-            let completion = transfer.take_completion();
+            let completion = take(&mut transfer);
             self.idle_transfer = Some(transfer);
             Poll::Ready(completion)
         } else {
@@ -909,28 +1011,34 @@ impl WindowsEndpoint {
         }
     }
 
-    pub(crate) fn poll_next_iso_complete(&mut self, cx: &mut Context) -> Poll<IsoCompletion> {
-        self.poll_next_complete(cx).map(|c| IsoCompletion {
-            buffer: IsoBuffer::from_transfer(c.buffer, Vec::new()),
-            status: c.status,
-        })
+    pub(crate) fn poll_next_complete(&mut self, cx: &mut Context) -> Poll<Completion> {
+        self.poll_next(cx, TransferData::take_completion)
     }
 
-    pub(crate) fn wait_next_complete(&mut self, timeout: Duration) -> Option<Completion> {
+    pub(crate) fn poll_next_iso_complete(&mut self, cx: &mut Context) -> Poll<IsoCompletion> {
+        self.poll_next(cx, TransferData::take_iso_completion)
+    }
+
+    fn wait_next<T>(
+        &mut self,
+        timeout: Duration,
+        take: impl Fn(&mut TransferData) -> T,
+    ) -> Option<T> {
         self.inner.notify.wait_timeout(timeout, || {
             take_completed_from_queue(&mut self.pending).map(|mut transfer| {
-                let completion = transfer.take_completion();
+                let completion = take(&mut transfer);
                 self.idle_transfer = Some(transfer);
                 completion
             })
         })
     }
 
+    pub(crate) fn wait_next_complete(&mut self, timeout: Duration) -> Option<Completion> {
+        self.wait_next(timeout, TransferData::take_completion)
+    }
+
     pub(crate) fn wait_next_iso_complete(&mut self, timeout: Duration) -> Option<IsoCompletion> {
-        self.wait_next_complete(timeout).map(|c| IsoCompletion {
-            buffer: IsoBuffer::from_transfer(c.buffer, Vec::new()),
-            status: c.status,
-        })
+        self.wait_next(timeout, TransferData::take_iso_completion)
     }
 
     pub(crate) fn clear_halt(&mut self) -> impl MaybeFuture<Output = Result<(), Error>> + use<> {
