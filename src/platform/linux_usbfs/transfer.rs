@@ -147,14 +147,7 @@ impl TransferData {
 
     #[inline]
     pub fn status(&self) -> Result<(), TransferError> {
-        if self.urb().status == 0 {
-            return Ok(());
-        }
-
-        // It's sometimes positive, sometimes negative, but rustix panics if negative.
-        Err(errno_to_transfer_error(Errno::from_raw_os_error(
-            self.urb().status.abs(),
-        )))
+        status_to_result(self.urb().status)
     }
 
     #[inline]
@@ -176,6 +169,17 @@ impl Pending<TransferData> {
         // it may be mutably aliased.
         unsafe { *(&raw mut (*self.as_ptr()).urb) }
     }
+}
+
+fn status_to_result(status: i32) -> Result<(), TransferError> {
+    if status == 0 {
+        return Ok(());
+    }
+
+    // It's sometimes positive, sometimes negative, but rustix panics if negative.
+    Err(errno_to_transfer_error(Errno::from_raw_os_error(
+        status.abs(),
+    )))
 }
 
 impl Drop for TransferData {
