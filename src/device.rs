@@ -960,6 +960,7 @@ impl<Dir: EndpointDirection> Endpoint<Isochronous, Dir> {
     /// Platform-specific notes:
     /// - Linux: if only some packets are too late, only those fail. A transfer submitted when none is
     ///   pending may start a new stream instead of failing.
+    /// - WebUSB: this has no effect, as the browser decides when transfers start.
     pub fn begin(&mut self) {
         self.backend.begin_iso()
     }

@@ -139,6 +139,7 @@ impl BulkOrInterrupt for Interrupt {}
 ///
 /// Platform-specific notes:
 /// - Linux and Android: a transfer is limited to 128 packets.
+/// - WebUSB: transfers can't be cancelled.
 pub enum Isochronous {}
 impl private::Sealed for Isochronous {}
 impl EndpointType for Isochronous {

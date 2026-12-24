@@ -25,13 +25,14 @@ use crate::{
         DESCRIPTOR_TYPE_CONFIGURATION, DESCRIPTOR_TYPE_DEVICE,
     },
     transfer::{
-        Buffer, Completion, ControlIn, ControlOut, ControlType, Direction, IsoBuffer,
-        IsoCompletion, Recipient, TransferError,
+        iso::IsoPacket, Buffer, Completion, ControlIn, ControlOut, ControlType, Direction,
+        IsoBuffer, IsoCompletion, Recipient, TransferError,
     },
     DeviceInfo, Error, ErrorKind, MaybeFuture, Speed,
 };
 
 use super::{
+    iso::{complete_iso, submit_iso},
     js_value_to_error, js_value_to_transfer_error, webusb_status_to_nusb_transfer_error, WebFuture,
 };
 
@@ -360,13 +361,6 @@ impl WebusbInterface {
         self: &Arc<Self>,
         descriptor: EndpointDescriptor,
     ) -> Result<WebusbEndpoint, Error> {
-        if descriptor.transfer_type() == crate::descriptors::TransferType::Isochronous {
-            return Err(Error::new(
-                ErrorKind::Unsupported,
-                "isochronous transfers are not supported on this platform",
-            ));
-        }
-
         let address = descriptor.address();
         let max_packet_size = descriptor.max_packet_size();
 
@@ -421,6 +415,8 @@ pub(super) struct Pending {
     future: Result<JsFuture<JsValue>, TransferError>,
     pub(super) buffer: Buffer,
     pub(super) direction: Direction,
+    /// The packets of an isochronous transfer.
+    pub(super) packets: Vec<IsoPacket>,
 }
 
 impl Pending {
@@ -437,6 +433,7 @@ impl Pending {
             future,
             buffer,
             direction,
+            packets: Vec::new(),
         }
     }
 
@@ -482,6 +479,7 @@ impl WebusbEndpoint {
             future: Err(error),
             buffer,
             direction: Direction::from_address(self.inner.address),
+            packets: Vec::new(),
         });
     }
 
@@ -510,24 +508,33 @@ impl WebusbEndpoint {
     pub(crate) fn begin_iso(&mut self) {}
 
     pub(crate) fn submit_iso(&mut self, buffer: IsoBuffer) {
-        self.submit_err(buffer.data, TransferError::InvalidArgument)
+        self.pending.push_back(submit_iso(
+            &self.inner.interface.device.device,
+            self.inner.address,
+            buffer,
+        ));
     }
 
-    pub(crate) fn poll_next_complete(&mut self, cx: &mut Context) -> Poll<Completion> {
+    fn poll_next<T>(
+        &mut self,
+        cx: &mut Context,
+        complete: impl Fn(Pending, Result<JsValue, TransferError>) -> T,
+    ) -> Poll<T> {
         let head = self
             .pending
             .front_mut()
             .expect("poll_next_complete called with no transfers pending");
         let result = ready!(head.poll(cx));
         let transfer = self.pending.pop_front().unwrap();
-        Poll::Ready(complete_transfer(transfer, result))
+        Poll::Ready(complete(transfer, result))
+    }
+
+    pub(crate) fn poll_next_complete(&mut self, cx: &mut Context) -> Poll<Completion> {
+        self.poll_next(cx, complete_transfer)
     }
 
     pub(crate) fn poll_next_iso_complete(&mut self, cx: &mut Context) -> Poll<IsoCompletion> {
-        self.poll_next_complete(cx).map(|c| IsoCompletion {
-            buffer: IsoBuffer::from_transfer(c.buffer, Vec::new()),
-            status: c.status,
-        })
+        self.poll_next(cx, complete_iso)
     }
 
     pub(crate) fn clear_halt(&self) -> impl MaybeFuture<Output = Result<(), Error>> + use<> {
