@@ -406,19 +406,40 @@ impl Drop for WebusbInterface {
 /// WebUSB owns its own buffers in JS land, so unlike the OS-level backends
 /// we just hold the user's `Buffer` alongside the `JsFuture` for the in-flight
 /// promise.
-enum Pending {
-    InFlight {
-        future: JsFuture<JsValue>,
+pub(super) struct Pending {
+    /// The transfer, or the error if submission failed synchronously (e.g.
+    /// validation error or a thrown exception from the WebUSB API), which is
+    /// returned as a completion when the caller next polls.
+    future: Result<JsFuture<JsValue>, TransferError>,
+    pub(super) buffer: Buffer,
+    pub(super) direction: Direction,
+}
+
+impl Pending {
+    pub(super) fn new(
+        promise: Result<Promise<JsValue>, JsValue>,
         buffer: Buffer,
         direction: Direction,
-    },
-    /// Submission failed synchronously (e.g. validation error or a thrown
-    /// exception from the WebUSB API). Returned as a completion when the
-    /// caller next polls.
-    Failed {
-        buffer: Buffer,
-        error: TransferError,
-    },
+    ) -> Pending {
+        let future = promise.map(JsFuture::from).map_err(|e| {
+            log::warn!("Failed to submit {direction:?} transfer: {e:?}");
+            js_value_to_transfer_error(e)
+        });
+        Pending {
+            future,
+            buffer,
+            direction,
+        }
+    }
+
+    pub(super) fn poll(&mut self, cx: &mut Context) -> Poll<Result<JsValue, TransferError>> {
+        match &mut self.future {
+            Ok(future) => Pin::new(future)
+                .poll(cx)
+                .map_err(js_value_to_transfer_error),
+            Err(e) => Poll::Ready(Err(*e)),
+        }
+    }
 }
 
 pub(crate) struct WebusbEndpoint {
@@ -449,7 +470,11 @@ impl WebusbEndpoint {
     /// Used by the public `Endpoint::submit` to surface validation errors
     /// through the same completion queue as real transfers.
     pub(crate) fn submit_err(&mut self, buffer: Buffer, error: TransferError) {
-        self.pending.push_back(Pending::Failed { buffer, error });
+        self.pending.push_back(Pending {
+            future: Err(error),
+            buffer,
+            direction: Direction::from_address(self.inner.address),
+        });
     }
 
     pub(crate) fn submit(&mut self, buffer: Buffer) {
@@ -458,36 +483,20 @@ impl WebusbEndpoint {
         let endpoint_number = address & 0x7F;
         let device = &self.inner.interface.device.device;
 
-        let promise: Promise<JsValue> = match direction {
+        let promise = match direction {
             Direction::Out => {
                 let array = Uint8Array::from(&buffer[..]);
-                match device.transfer_out_with_buffer_source(endpoint_number, array.unchecked_ref())
-                {
-                    Ok(p) => p.unchecked_into(),
-                    Err(e) => {
-                        log::warn!(
-                            "Failed to submit OUT transfer on endpoint {}: {:?}",
-                            endpoint_number,
-                            e
-                        );
-                        self.pending.push_back(Pending::Failed {
-                            buffer,
-                            error: TransferError::Fault,
-                        });
-                        return;
-                    }
-                }
+                device
+                    .transfer_out_with_buffer_source(endpoint_number, array.unchecked_ref())
+                    .map(|p| p.unchecked_into())
             }
-            Direction::In => device
+            Direction::In => Ok(device
                 .transfer_in(endpoint_number, buffer.requested_len() as u32)
-                .unchecked_into(),
+                .unchecked_into()),
         };
 
-        self.pending.push_back(Pending::InFlight {
-            future: JsFuture::from(promise),
-            buffer,
-            direction,
-        });
+        self.pending
+            .push_back(Pending::new(promise, buffer, direction));
     }
 
     pub(crate) fn poll_next_complete(&mut self, cx: &mut Context) -> Poll<Completion> {
@@ -495,29 +504,9 @@ impl WebusbEndpoint {
             .pending
             .front_mut()
             .expect("poll_next_complete called with no transfers pending");
-
-        match head {
-            Pending::Failed { .. } => {
-                let Some(Pending::Failed { buffer, error }) = self.pending.pop_front() else {
-                    unreachable!()
-                };
-                Poll::Ready(Completion {
-                    buffer,
-                    actual_len: 0,
-                    status: Err(error),
-                })
-            }
-            Pending::InFlight { future, .. } => {
-                let result = ready!(Pin::new(future).poll(cx));
-                let Some(Pending::InFlight {
-                    buffer, direction, ..
-                }) = self.pending.pop_front()
-                else {
-                    unreachable!()
-                };
-                Poll::Ready(complete_transfer(buffer, direction, result))
-            }
-        }
+        let result = ready!(head.poll(cx));
+        let transfer = self.pending.pop_front().unwrap();
+        Poll::Ready(complete_transfer(transfer, result))
     }
 
     pub(crate) fn clear_halt(&self) -> impl MaybeFuture<Output = Result<(), Error>> + use<> {
@@ -538,18 +527,19 @@ impl WebusbEndpoint {
     }
 }
 
-fn complete_transfer(
-    mut buffer: Buffer,
-    direction: Direction,
-    result: Result<JsValue, JsValue>,
-) -> Completion {
+fn complete_transfer(transfer: Pending, result: Result<JsValue, TransferError>) -> Completion {
+    let Pending {
+        mut buffer,
+        direction,
+        ..
+    } = transfer;
     let result = match result {
         Ok(r) => r,
         Err(e) => {
             return Completion {
                 buffer,
                 actual_len: 0,
-                status: Err(js_value_to_transfer_error(e)),
+                status: Err(e),
             };
         }
     };
