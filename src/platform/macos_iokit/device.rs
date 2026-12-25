@@ -553,45 +553,45 @@ impl MacEndpoint {
 
     pub(crate) fn submit(&mut self, buffer: Buffer) {
         let transfer = self.make_transfer(buffer);
+        let dir = Direction::from_address(self.inner.address);
+        let intf = self.inner.interface.interface.raw;
+        let pipe_ref = self.inner.pipe_ref;
+        let buf = transfer.buf as *mut c_void;
+        let len = transfer.requested_len;
+
+        self.submit_with(transfer, |refcon| unsafe {
+            match dir {
+                Direction::Out => call_iokit_function!(
+                    intf,
+                    WritePipeAsync(pipe_ref, buf, len, Some(transfer_callback), refcon)
+                ),
+                Direction::In => call_iokit_function!(
+                    intf,
+                    ReadPipeAsync(pipe_ref, buf, len, Some(transfer_callback), refcon)
+                ),
+            }
+        });
+    }
+
+    /// Submit a transfer with `start`, which passes it to IOKit with the given `refcon`.
+    fn submit_with(
+        &mut self,
+        transfer: Idle<TransferData>,
+        start: impl FnOnce(*mut c_void) -> IOReturn,
+    ) {
         let endpoint = self.inner.address;
         let dir = Direction::from_address(endpoint);
-        let req_len = transfer.requested_len;
-        let buf_ptr = transfer.buf;
+        let len = transfer.requested_len;
 
         let transfer = transfer.pre_submit();
         let ptr = transfer.as_ptr();
 
-        let res = unsafe {
-            match dir {
-                Direction::Out => call_iokit_function!(
-                    self.inner.interface.interface.raw,
-                    WritePipeAsync(
-                        self.inner.pipe_ref,
-                        buf_ptr as *mut c_void,
-                        req_len,
-                        Some(transfer_callback),
-                        ptr as *mut c_void
-                    )
-                ),
-                Direction::In => call_iokit_function!(
-                    self.inner.interface.interface.raw,
-                    ReadPipeAsync(
-                        self.inner.pipe_ref,
-                        buf_ptr as *mut c_void,
-                        req_len,
-                        Some(transfer_callback),
-                        ptr as *mut c_void
-                    )
-                ),
-            }
-        };
+        debug!("Submit {dir:?} transfer {ptr:?} of len {len} on endpoint {endpoint:02X}");
 
-        if res == kIOReturnSuccess {
-            debug!(
-                "Submitted {dir:?} transfer {ptr:?} of len {req_len} on endpoint {endpoint:02X}"
-            );
-        } else {
-            error!("Failed to submit {dir:?} transfer {ptr:?} of len {req_len} on endpoint {endpoint:02X}: {res:x}");
+        let res = start(ptr as *mut c_void);
+
+        if res != kIOReturnSuccess {
+            error!("Failed to submit {dir:?} transfer {ptr:?} of len {len} on endpoint {endpoint:02X}: {res:x}");
             unsafe {
                 // Complete the transfer in the place of the callback
                 (*ptr).status = res;
