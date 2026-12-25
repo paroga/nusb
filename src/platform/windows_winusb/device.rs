@@ -651,11 +651,15 @@ impl WindowsInterface {
         })
     }
 
-    fn submit(&self, mut t: Idle<TransferData>) -> Pending<TransferData> {
+    /// Submit a transfer with `start`, which passes it to WinUSB with the given `OVERLAPPED`.
+    fn submit_with(
+        &self,
+        mut t: Idle<TransferData>,
+        start: impl FnOnce(*mut OVERLAPPED) -> i32,
+    ) -> Pending<TransferData> {
         let endpoint = t.endpoint;
         let dir = Direction::from_address(endpoint);
         let len = t.requested_len;
-        let buf = t.buf;
         t.overlapped = unsafe { mem::zeroed() };
 
         let t = t.pre_submit();
@@ -667,28 +671,27 @@ impl WindowsInterface {
             StartThreadpoolIo(self.threadpool_io);
         }
 
-        let r = unsafe {
-            match dir {
-                Direction::Out => WinUsb_WritePipe(
-                    self.winusb_handle,
-                    endpoint,
-                    buf,
-                    len,
-                    null_mut(),
-                    ptr as *mut OVERLAPPED,
-                ),
-                Direction::In => WinUsb_ReadPipe(
-                    self.winusb_handle,
-                    endpoint,
-                    buf,
-                    len,
-                    null_mut(),
-                    ptr as *mut OVERLAPPED,
-                ),
-            }
-        };
+        let r = start(ptr as *mut OVERLAPPED);
 
         self.post_submit(r, t)
+    }
+
+    fn submit(&self, t: Idle<TransferData>) -> Pending<TransferData> {
+        let handle = self.winusb_handle;
+        let endpoint = t.endpoint;
+        let len = t.requested_len;
+        let buf = t.buf;
+
+        self.submit_with(t, |overlapped| unsafe {
+            match Direction::from_address(endpoint) {
+                Direction::Out => {
+                    WinUsb_WritePipe(handle, endpoint, buf, len, null_mut(), overlapped)
+                }
+                Direction::In => {
+                    WinUsb_ReadPipe(handle, endpoint, buf, len, null_mut(), overlapped)
+                }
+            }
+        })
     }
 
     fn submit_control(
