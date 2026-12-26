@@ -477,7 +477,7 @@ impl MacInterface {
             interval: descriptor.interval(),
             next_iso_frame: None,
             pending: VecDeque::new(),
-            idle_transfer: None,
+            idle_transfers: Vec::new(),
         })
     }
 
@@ -520,7 +520,8 @@ pub(crate) struct MacEndpoint {
     /// A queue of pending transfers, expected to complete in order
     pending: VecDeque<Pending<TransferData>>,
 
-    idle_transfer: Option<Idle<TransferData>>,
+    /// Completed transfers to use again
+    idle_transfers: Vec<Idle<TransferData>>,
 }
 
 struct EndpointInner {
@@ -554,8 +555,8 @@ impl MacEndpoint {
     }
 
     fn get_transfer(&mut self) -> Idle<TransferData> {
-        self.idle_transfer
-            .take()
+        self.idle_transfers
+            .pop()
             .unwrap_or_else(|| Idle::new(self.inner.clone(), TransferData::new()))
     }
 
@@ -699,7 +700,7 @@ impl MacEndpoint {
         if let Some(mut transfer) = take_completed_from_queue(&mut self.pending) {
             let dir = Direction::from_address(self.inner.address);
             let completion = unsafe { take(&mut transfer, dir) };
-            self.idle_transfer = Some(transfer);
+            self.idle_transfers.push(transfer);
             Poll::Ready(completion)
         } else {
             Poll::Pending
@@ -723,7 +724,7 @@ impl MacEndpoint {
             take_completed_from_queue(&mut self.pending).map(|mut transfer| {
                 let dir = Direction::from_address(self.inner.address);
                 let completion = unsafe { take(&mut transfer, dir) };
-                self.idle_transfer = Some(transfer);
+                self.idle_transfers.push(transfer);
                 completion
             })
         })

@@ -657,7 +657,7 @@ impl WindowsInterface {
             iso_packet_len,
             begin_iso: true,
             pending: VecDeque::new(),
-            idle_transfer: None,
+            idle_transfers: Vec::new(),
         })
     }
 
@@ -879,7 +879,8 @@ pub(crate) struct WindowsEndpoint {
     /// A queue of pending transfers, expected to complete in order
     pending: VecDeque<Pending<TransferData>>,
 
-    idle_transfer: Option<Idle<TransferData>>,
+    /// Completed transfers to use again
+    idle_transfers: Vec<Idle<TransferData>>,
 }
 
 struct EndpointInner {
@@ -915,7 +916,7 @@ impl WindowsEndpoint {
     }
 
     fn get_transfer(&mut self) -> Idle<TransferData> {
-        self.idle_transfer.take().unwrap_or_else(|| {
+        self.idle_transfers.pop().unwrap_or_else(|| {
             Idle::new(
                 self.inner.clone(),
                 TransferData::new(self.inner.interface.clone(), self.inner.address),
@@ -1004,7 +1005,7 @@ impl WindowsEndpoint {
         self.inner.notify.subscribe(cx);
         if let Some(mut transfer) = take_completed_from_queue(&mut self.pending) {
             let completion = take(&mut transfer);
-            self.idle_transfer = Some(transfer);
+            self.idle_transfers.push(transfer);
             Poll::Ready(completion)
         } else {
             Poll::Pending
@@ -1027,7 +1028,7 @@ impl WindowsEndpoint {
         self.inner.notify.wait_timeout(timeout, || {
             take_completed_from_queue(&mut self.pending).map(|mut transfer| {
                 let completion = take(&mut transfer);
-                self.idle_transfer = Some(transfer);
+                self.idle_transfers.push(transfer);
                 completion
             })
         })

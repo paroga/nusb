@@ -718,7 +718,7 @@ impl LinuxInterface {
             max_packet_size,
             pending: VecDeque::new(),
             begin_iso: true,
-            idle_transfer: None,
+            idle_transfers: Vec::new(),
         })
     }
 
@@ -764,7 +764,8 @@ pub(crate) struct LinuxEndpoint {
     /// Start a new stream with the next isochronous transfer
     begin_iso: bool,
 
-    idle_transfer: Option<Idle<TransferData>>,
+    /// Completed transfers to use again
+    idle_transfers: Vec<Idle<TransferData>>,
 }
 
 struct EndpointInner {
@@ -794,7 +795,7 @@ impl LinuxEndpoint {
     }
 
     fn get_transfer(&mut self) -> Idle<TransferData> {
-        self.idle_transfer.take().unwrap_or_else(|| {
+        self.idle_transfers.pop().unwrap_or_else(|| {
             Idle::new(
                 self.inner.clone(),
                 super::TransferData::new(self.inner.address, self.inner.ep_type),
@@ -832,7 +833,7 @@ impl LinuxEndpoint {
         self.inner.notify.subscribe(cx);
         if let Some(mut transfer) = take_completed_from_queue(&mut self.pending) {
             let completion = take(&mut transfer);
-            self.idle_transfer = Some(transfer);
+            self.idle_transfers.push(transfer);
             Poll::Ready(completion)
         } else {
             Poll::Pending
@@ -855,7 +856,7 @@ impl LinuxEndpoint {
         self.inner.notify.wait_timeout(timeout, || {
             take_completed_from_queue(&mut self.pending).map(|mut transfer| {
                 let completion = take(&mut transfer);
-                self.idle_transfer = Some(transfer);
+                self.idle_transfers.push(transfer);
                 completion
             })
         })
