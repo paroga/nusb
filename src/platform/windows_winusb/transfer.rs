@@ -6,9 +6,9 @@ use std::{
 
 use windows_sys::Win32::{
     Foundation::{
-        ERROR_DEVICE_NOT_CONNECTED, ERROR_FILE_NOT_FOUND, ERROR_GEN_FAILURE, ERROR_NO_SUCH_DEVICE,
-        ERROR_OPERATION_ABORTED, ERROR_REQUEST_ABORTED, ERROR_SEM_TIMEOUT, ERROR_SUCCESS,
-        ERROR_TIMEOUT,
+        ERROR_BAD_COMMAND, ERROR_DEVICE_NOT_CONNECTED, ERROR_FILE_NOT_FOUND, ERROR_GEN_FAILURE,
+        ERROR_INVALID_PARAMETER, ERROR_NO_SUCH_DEVICE, ERROR_OPERATION_ABORTED,
+        ERROR_REQUEST_ABORTED, ERROR_SEM_TIMEOUT, ERROR_SUCCESS, ERROR_TIMEOUT,
     },
     System::IO::OVERLAPPED,
 };
@@ -23,9 +23,11 @@ pub(crate) fn transfer_error_from_win32(e: u32) -> Result<(), TransferError> {
         ERROR_REQUEST_ABORTED | ERROR_TIMEOUT | ERROR_SEM_TIMEOUT | ERROR_OPERATION_ABORTED => {
             Err(TransferError::Cancelled)
         }
-        ERROR_FILE_NOT_FOUND | ERROR_DEVICE_NOT_CONNECTED | ERROR_NO_SUCH_DEVICE => {
-            Err(TransferError::Disconnected)
-        }
+        ERROR_BAD_COMMAND
+        | ERROR_FILE_NOT_FOUND
+        | ERROR_DEVICE_NOT_CONNECTED
+        | ERROR_NO_SUCH_DEVICE => Err(TransferError::Disconnected),
+        ERROR_INVALID_PARAMETER => Err(TransferError::InvalidArgument),
         e => Err(TransferError::Unknown(e)),
     }
 }

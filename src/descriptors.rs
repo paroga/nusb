@@ -22,6 +22,9 @@ pub(crate) const DESCRIPTOR_LEN_ENDPOINT: u8 = 7;
 
 pub(crate) const DESCRIPTOR_TYPE_STRING: u8 = 0x03;
 
+pub(crate) const DESCRIPTOR_TYPE_SS_ENDPOINT_COMPANION: u8 = 0x30;
+pub(crate) const DESCRIPTOR_TYPE_SSP_ISO_ENDPOINT_COMPANION: u8 = 0x31;
+
 /// USB defined language IDs for string descriptors.
 ///
 /// In practice, different language IDs are not used,
@@ -655,6 +658,26 @@ impl<'a> EndpointDescriptor<'a> {
     pub fn packets_per_microframe(&self) -> u8 {
         ((self.max_packet_size_raw() >> 11) & 0b11) as u8 + 1
     }
+
+    /// For isochronous endpoints, get the maximum number of bytes transferred in one service
+    /// interval, at any speed.
+    ///
+    /// This is from the companion descriptors at SuperSpeed and above, otherwise it is
+    /// [`max_packet_size`][`Self::max_packet_size`] times
+    /// [`packets_per_microframe`][`Self::packets_per_microframe`].
+    pub fn max_bytes_per_interval(&self) -> usize {
+        let companion = |ty, len| {
+            self.descriptors()
+                .find(move |d| d.descriptor_type() == ty && d.descriptor_len() >= len)
+        };
+        if let Some(d) = companion(DESCRIPTOR_TYPE_SSP_ISO_ENDPOINT_COMPANION, 8) {
+            u32::from_le_bytes([d[4], d[5], d[6], d[7]]) as usize
+        } else if let Some(d) = companion(DESCRIPTOR_TYPE_SS_ENDPOINT_COMPANION, 6) {
+            u16::from_le_bytes([d[4], d[5]]) as usize
+        } else {
+            self.max_packet_size() * self.packets_per_microframe() as usize
+        }
+    }
 }
 
 descriptor_fields! {
@@ -859,6 +882,23 @@ fn test_extra_descriptors() {
     let endpoint = endpoints.next().unwrap();
     assert_eq!(endpoint.address(), 0x83);
     assert_eq!(endpoint.descriptors().map(|d| d.as_bytes()).collect::<Vec<_>>(), vec![&[0x03, 0x31, 0x55]]);
+}
+
+#[test]
+fn test_max_bytes_per_interval() {
+    let max = |d: &[u8]| EndpointDescriptor(d).max_bytes_per_interval();
+    // Full speed
+    assert_eq!(max(&[7, 5, 0x81, 1, 0xff, 0x03, 1]), 1023);
+    // High speed, 1 to 3 packets per microframe
+    assert_eq!(max(&[7, 5, 0x81, 1, 0x20, 0x03, 1]), 800);
+    assert_eq!(max(&[7, 5, 0x81, 1, 0x20, 0x0b, 1]), 1600);
+    assert_eq!(max(&[7, 5, 0x81, 1, 0x20, 0x13, 1]), 2400);
+    // SuperSpeed
+    let mut ss = vec![7, 5, 0x81, 1, 0x00, 0x04, 1, 6, 0x30, 1, 1, 0x00, 0x10];
+    assert_eq!(max(&ss), 4096);
+    // SuperSpeedPlus
+    ss.extend([8, 0x31, 0, 0, 0x00, 0x00, 0x01, 0x00]);
+    assert_eq!(max(&ss), 65536);
 }
 
 #[test]

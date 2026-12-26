@@ -20,8 +20,8 @@ use windows_sys::Win32::{
     },
     Foundation::{
         GetLastError, ERROR_BAD_COMMAND, ERROR_DEVICE_NOT_CONNECTED, ERROR_FILE_NOT_FOUND,
-        ERROR_IO_PENDING, ERROR_NOT_FOUND, ERROR_NO_MORE_ITEMS, ERROR_NO_SUCH_DEVICE, FALSE,
-        HANDLE, TRUE,
+        ERROR_INVALID_PARAMETER, ERROR_IO_PENDING, ERROR_NOT_FOUND, ERROR_NO_MORE_ITEMS,
+        ERROR_NO_SUCH_DEVICE, FALSE, HANDLE, TRUE,
     },
     System::{
         Threading::{
@@ -43,7 +43,8 @@ use crate::{
         internal::{
             notify_completion, take_completed_from_queue, Idle, Notify, Pending, TransferFuture,
         },
-        Buffer, Completion, ControlIn, ControlOut, Direction, Recipient, TransferError,
+        Buffer, Completion, ControlIn, ControlOut, Direction, IsoBuffer, IsoCompletion, Recipient,
+        TransferError,
     },
     DeviceInfo, Error, ErrorKind, MaybeFuture, Speed,
 };
@@ -612,6 +613,13 @@ impl WindowsInterface {
         self: &Arc<Self>,
         descriptor: EndpointDescriptor,
     ) -> Result<WindowsEndpoint, Error> {
+        if descriptor.transfer_type() == crate::descriptors::TransferType::Isochronous {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "isochronous transfers are not supported on this platform",
+            ));
+        }
+
         let address = descriptor.address();
         let max_packet_size = descriptor.max_packet_size();
 
@@ -651,11 +659,15 @@ impl WindowsInterface {
         })
     }
 
-    fn submit(&self, mut t: Idle<TransferData>) -> Pending<TransferData> {
+    /// Submit a transfer with `start`, which passes it to WinUSB with the given `OVERLAPPED`.
+    fn submit_with(
+        &self,
+        mut t: Idle<TransferData>,
+        start: impl FnOnce(*mut OVERLAPPED) -> i32,
+    ) -> Pending<TransferData> {
         let endpoint = t.endpoint;
         let dir = Direction::from_address(endpoint);
         let len = t.requested_len;
-        let buf = t.buf;
         t.overlapped = unsafe { mem::zeroed() };
 
         let t = t.pre_submit();
@@ -667,28 +679,27 @@ impl WindowsInterface {
             StartThreadpoolIo(self.threadpool_io);
         }
 
-        let r = unsafe {
-            match dir {
-                Direction::Out => WinUsb_WritePipe(
-                    self.winusb_handle,
-                    endpoint,
-                    buf,
-                    len,
-                    null_mut(),
-                    ptr as *mut OVERLAPPED,
-                ),
-                Direction::In => WinUsb_ReadPipe(
-                    self.winusb_handle,
-                    endpoint,
-                    buf,
-                    len,
-                    null_mut(),
-                    ptr as *mut OVERLAPPED,
-                ),
-            }
-        };
+        let r = start(ptr as *mut OVERLAPPED);
 
         self.post_submit(r, t)
+    }
+
+    fn submit(&self, t: Idle<TransferData>) -> Pending<TransferData> {
+        let handle = self.winusb_handle;
+        let endpoint = t.endpoint;
+        let len = t.requested_len;
+        let buf = t.buf;
+
+        self.submit_with(t, |overlapped| unsafe {
+            match Direction::from_address(endpoint) {
+                Direction::Out => {
+                    WinUsb_WritePipe(handle, endpoint, buf, len, null_mut(), overlapped)
+                }
+                Direction::In => {
+                    WinUsb_ReadPipe(handle, endpoint, buf, len, null_mut(), overlapped)
+                }
+            }
+        })
     }
 
     fn submit_control(
@@ -781,6 +792,7 @@ impl WindowsInterface {
                     | ERROR_FILE_NOT_FOUND
                     | ERROR_DEVICE_NOT_CONNECTED
                     | ERROR_NO_SUCH_DEVICE => Err(TransferError::Disconnected),
+                    ERROR_INVALID_PARAMETER => Err(TransferError::InvalidArgument),
                     other => Err(TransferError::Unknown(other)),
                 };
                 notify_completion::<TransferData>(t.as_ptr());
@@ -853,13 +865,17 @@ impl WindowsEndpoint {
         }
     }
 
-    fn make_transfer(&mut self, buffer: Buffer) -> Idle<TransferData> {
-        let mut t = self.idle_transfer.take().unwrap_or_else(|| {
+    fn get_transfer(&mut self) -> Idle<TransferData> {
+        self.idle_transfer.take().unwrap_or_else(|| {
             Idle::new(
                 self.inner.clone(),
                 TransferData::new(self.inner.interface.clone(), self.inner.address),
             )
-        });
+        })
+    }
+
+    fn make_transfer(&mut self, buffer: Buffer) -> Idle<TransferData> {
+        let mut t = self.get_transfer();
         t.set_buffer(buffer);
         t
     }
@@ -868,6 +884,12 @@ impl WindowsEndpoint {
         let t = self.make_transfer(buffer);
         let t = self.inner.interface.submit(t);
         self.pending.push_back(t);
+    }
+
+    pub(crate) fn begin_iso(&mut self) {}
+
+    pub(crate) fn submit_iso(&mut self, buffer: IsoBuffer) {
+        self.submit_err(buffer.data, TransferError::InvalidArgument)
     }
 
     pub(crate) fn submit_err(&mut self, buffer: Buffer, err: TransferError) {
@@ -887,6 +909,13 @@ impl WindowsEndpoint {
         }
     }
 
+    pub(crate) fn poll_next_iso_complete(&mut self, cx: &mut Context) -> Poll<IsoCompletion> {
+        self.poll_next_complete(cx).map(|c| IsoCompletion {
+            buffer: IsoBuffer::from_transfer(c.buffer, Vec::new()),
+            status: c.status,
+        })
+    }
+
     pub(crate) fn wait_next_complete(&mut self, timeout: Duration) -> Option<Completion> {
         self.inner.notify.wait_timeout(timeout, || {
             take_completed_from_queue(&mut self.pending).map(|mut transfer| {
@@ -894,6 +923,13 @@ impl WindowsEndpoint {
                 self.idle_transfer = Some(transfer);
                 completion
             })
+        })
+    }
+
+    pub(crate) fn wait_next_iso_complete(&mut self, timeout: Duration) -> Option<IsoCompletion> {
+        self.wait_next_complete(timeout).map(|c| IsoCompletion {
+            buffer: IsoBuffer::from_transfer(c.buffer, Vec::new()),
+            status: c.status,
         })
     }
 

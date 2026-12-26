@@ -20,7 +20,8 @@ use crate::{
         internal::{
             notify_completion, take_completed_from_queue, Idle, Notify, Pending, TransferFuture,
         },
-        Buffer, Completion, ControlIn, ControlOut, Direction, TransferError,
+        Buffer, Completion, ControlIn, ControlOut, Direction, IsoBuffer, IsoCompletion,
+        TransferError,
     },
     DeviceInfo, Error, ErrorKind, MaybeFuture, Speed,
 };
@@ -446,6 +447,13 @@ impl MacInterface {
         self: &Arc<Self>,
         descriptor: EndpointDescriptor,
     ) -> Result<MacEndpoint, Error> {
+        if descriptor.transfer_type() == crate::descriptors::TransferType::Isochronous {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "isochronous transfers are not supported on this platform",
+            ));
+        }
+
         let address = descriptor.address();
         let max_packet_size = descriptor.max_packet_size();
 
@@ -542,56 +550,59 @@ impl MacEndpoint {
         );
     }
 
-    fn make_transfer(&mut self, buffer: Buffer) -> Idle<TransferData> {
-        let mut transfer = self
-            .idle_transfer
+    fn get_transfer(&mut self) -> Idle<TransferData> {
+        self.idle_transfer
             .take()
-            .unwrap_or_else(|| Idle::new(self.inner.clone(), TransferData::new()));
+            .unwrap_or_else(|| Idle::new(self.inner.clone(), TransferData::new()))
+    }
+
+    fn make_transfer(&mut self, buffer: Buffer) -> Idle<TransferData> {
+        let mut transfer = self.get_transfer();
         transfer.put_buffer(buffer, Direction::from_address(self.inner.address));
         transfer
     }
 
     pub(crate) fn submit(&mut self, buffer: Buffer) {
         let transfer = self.make_transfer(buffer);
+        let dir = Direction::from_address(self.inner.address);
+        let intf = self.inner.interface.interface.raw;
+        let pipe_ref = self.inner.pipe_ref;
+        let buf = transfer.buf as *mut c_void;
+        let len = transfer.requested_len;
+
+        self.submit_with(transfer, |refcon| unsafe {
+            match dir {
+                Direction::Out => call_iokit_function!(
+                    intf,
+                    WritePipeAsync(pipe_ref, buf, len, Some(transfer_callback), refcon)
+                ),
+                Direction::In => call_iokit_function!(
+                    intf,
+                    ReadPipeAsync(pipe_ref, buf, len, Some(transfer_callback), refcon)
+                ),
+            }
+        });
+    }
+
+    /// Submit a transfer with `start`, which passes it to IOKit with the given `refcon`.
+    fn submit_with(
+        &mut self,
+        transfer: Idle<TransferData>,
+        start: impl FnOnce(*mut c_void) -> IOReturn,
+    ) {
         let endpoint = self.inner.address;
         let dir = Direction::from_address(endpoint);
-        let req_len = transfer.requested_len;
-        let buf_ptr = transfer.buf;
+        let len = transfer.requested_len;
 
         let transfer = transfer.pre_submit();
         let ptr = transfer.as_ptr();
 
-        let res = unsafe {
-            match dir {
-                Direction::Out => call_iokit_function!(
-                    self.inner.interface.interface.raw,
-                    WritePipeAsync(
-                        self.inner.pipe_ref,
-                        buf_ptr as *mut c_void,
-                        req_len,
-                        Some(transfer_callback),
-                        ptr as *mut c_void
-                    )
-                ),
-                Direction::In => call_iokit_function!(
-                    self.inner.interface.interface.raw,
-                    ReadPipeAsync(
-                        self.inner.pipe_ref,
-                        buf_ptr as *mut c_void,
-                        req_len,
-                        Some(transfer_callback),
-                        ptr as *mut c_void
-                    )
-                ),
-            }
-        };
+        debug!("Submit {dir:?} transfer {ptr:?} of len {len} on endpoint {endpoint:02X}");
 
-        if res == kIOReturnSuccess {
-            debug!(
-                "Submitted {dir:?} transfer {ptr:?} of len {req_len} on endpoint {endpoint:02X}"
-            );
-        } else {
-            error!("Failed to submit {dir:?} transfer {ptr:?} of len {req_len} on endpoint {endpoint:02X}: {res:x}");
+        let res = start(ptr as *mut c_void);
+
+        if res != kIOReturnSuccess {
+            error!("Failed to submit {dir:?} transfer {ptr:?} of len {len} on endpoint {endpoint:02X}: {res:x}");
             unsafe {
                 // Complete the transfer in the place of the callback
                 (*ptr).status = res;
@@ -600,6 +611,12 @@ impl MacEndpoint {
         }
 
         self.pending.push_back(transfer);
+    }
+
+    pub(crate) fn begin_iso(&mut self) {}
+
+    pub(crate) fn submit_iso(&mut self, buffer: IsoBuffer) {
+        self.submit_err(buffer.data, TransferError::InvalidArgument)
     }
 
     pub(crate) fn submit_err(&mut self, buffer: Buffer, err: TransferError) {
@@ -621,6 +638,13 @@ impl MacEndpoint {
         }
     }
 
+    pub(crate) fn poll_next_iso_complete(&mut self, cx: &mut Context) -> Poll<IsoCompletion> {
+        self.poll_next_complete(cx).map(|c| IsoCompletion {
+            buffer: IsoBuffer::from_transfer(c.buffer, Vec::new()),
+            status: c.status,
+        })
+    }
+
     pub(crate) fn wait_next_complete(&mut self, timeout: Duration) -> Option<Completion> {
         self.inner.notify.wait_timeout(timeout, || {
             take_completed_from_queue(&mut self.pending).map(|mut transfer| {
@@ -629,6 +653,13 @@ impl MacEndpoint {
                 self.idle_transfer = Some(transfer);
                 completion
             })
+        })
+    }
+
+    pub(crate) fn wait_next_iso_complete(&mut self, timeout: Duration) -> Option<IsoCompletion> {
+        self.wait_next_complete(timeout).map(|c| IsoCompletion {
+            buffer: IsoBuffer::from_transfer(c.buffer, Vec::new()),
+            status: c.status,
         })
     }
 
