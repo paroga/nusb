@@ -1,5 +1,5 @@
 use wasm_bindgen_futures::{
-    js_sys::{Array, Number, Uint8Array},
+    js_sys::{Array, DataView, Number, Uint8Array},
     wasm_bindgen::{JsCast, JsValue},
 };
 use web_sys::{
@@ -41,6 +41,25 @@ pub(super) fn submit_iso(device: &UsbDevice, address: u8, buffer: IsoBuffer) -> 
     transfer
 }
 
+fn data_view_to_array(data: &DataView) -> Uint8Array {
+    Uint8Array::new_with_byte_offset_and_length(
+        &data.buffer(),
+        data.byte_offset() as u32,
+        data.byte_length() as u32,
+    )
+}
+
+/// Copy the data of all packets into `buffer` at once.
+///
+/// Returns the offset of the first packet in the `ArrayBuffer` they share.
+fn copy_all(result: &UsbIsochronousInTransferResult, buffer: &mut [u8]) -> Option<usize> {
+    let data = result
+        .data()
+        .filter(|data| data.byte_length() <= buffer.len())?;
+    data_view_to_array(&data).copy_to(&mut buffer[..data.byte_length()]);
+    Some(data.byte_offset())
+}
+
 pub(super) fn complete_iso(
     transfer: Pending,
     result: Result<JsValue, TransferError>,
@@ -52,11 +71,13 @@ pub(super) fn complete_iso(
         ..
     } = transfer;
     let status = result.as_ref().map(|_| ()).map_err(|e| *e);
+    let mut copied_from = None;
     let results: Option<Array> = result.ok().map(|result| match direction {
-        Direction::In => result
-            .unchecked_into::<UsbIsochronousInTransferResult>()
-            .packets()
-            .unchecked_into(),
+        Direction::In => {
+            let result: UsbIsochronousInTransferResult = result.unchecked_into();
+            copied_from = copy_all(&result, &mut buffer);
+            result.packets().unchecked_into()
+        }
         Direction::Out => result
             .unchecked_into::<UsbIsochronousOutTransferResult>()
             .packets()
@@ -76,16 +97,15 @@ pub(super) fn complete_iso(
             (None, _) => (0, status.and(Err(TransferError::Fault))),
             (Some(result), Direction::In) => {
                 let packet: UsbIsochronousInTransferPacket = result.unchecked_into();
-                let data = packet.data().map_or(Uint8Array::new_with_length(0), |d| {
-                    Uint8Array::new_with_byte_offset_and_length(
-                        &d.buffer(),
-                        d.byte_offset() as u32,
-                        d.byte_length() as u32,
-                    )
-                });
-                let actual_len = data.length() as usize;
+                let data = packet.data();
+                let actual_len = data.as_ref().map_or(0, |d| d.byte_length());
                 if actual_len <= len {
-                    data.copy_to(&mut buffer[start..start + actual_len]);
+                    // Already copied, unless the browser placed the packets differently.
+                    if let Some(data) = data.filter(|d| {
+                        copied_from.is_none_or(|offset| d.byte_offset() != offset + start)
+                    }) {
+                        data_view_to_array(&data).copy_to(&mut buffer[start..start + actual_len]);
+                    }
                     let status = webusb_status_to_nusb_transfer_error(packet.status());
                     (actual_len as u32, status)
                 } else {
@@ -144,7 +164,7 @@ mod tests {
             "ep, lens",
             "if (ep != 1 || lens.join() != '4,4,4,4') throw new Error();
             const b = new Uint8Array([1, 2, 3, 0, 0, 0, 0, 0, 9, 8, 7, 6]).buffer;
-            return Promise.resolve({ packets: [
+            return Promise.resolve({ data: new DataView(b), packets: [
                 { status: 'ok', data: new DataView(b, 0, 3) },
                 { status: 'stall' },
                 { status: 'ok', data: new DataView(b, 8, 4) },
@@ -167,6 +187,33 @@ mod tests {
                 ]
             );
             buffer = c.buffer;
+        }
+    }
+
+    #[wasm_bindgen_test]
+    async fn iso_in_other_layouts() {
+        // Without gaps, not starting with the buffer, and without the data of all packets
+        for (data, first, second) in [
+            ("new DataView(b, 0, 5)", 0, 3),
+            ("new DataView(b, 1)", 1, 4),
+            ("null", 0, 4),
+        ] {
+            let device = device(
+                "isochronousTransferIn",
+                "",
+                &format!(
+                    "const b = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9]).buffer;
+                    return Promise.resolve({{ data: {data}, packets: [
+                        {{ status: 'ok', data: new DataView(b, {first}, 3) }},
+                        {{ status: 'ok', data: new DataView(b, {second}, 2) }},
+                    ]}});"
+                ),
+            );
+            let c = complete(submit_iso(&device, 0x81, iso_buffer(2, 4))).await;
+            let expected = [first..first + 3, second..second + 2];
+            for (p, bytes) in c.buffer.packets().zip(expected) {
+                assert!(p.unwrap().iter().copied().eq(bytes.map(|i| i + 1)));
+            }
         }
     }
 
