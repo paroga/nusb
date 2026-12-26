@@ -10,7 +10,7 @@ use std::{
 };
 
 use io_kit_sys::ret::{kIOReturnSuccess, IOReturn};
-use log::{debug, error};
+use log::{debug, error, warn};
 
 use crate::{
     bitset::EndpointBitSet,
@@ -33,7 +33,7 @@ use super::{
     iokit_c::IOUSBDevRequestTO,
     iokit_usb::{IoKitDevice, IoKitInterface},
     transfer::iso_frame_span,
-    TransferData,
+    LowLatencyBuffer, TransferData,
 };
 
 pub(crate) struct MacDevice {
@@ -617,6 +617,25 @@ impl MacEndpoint {
         self.pending.push_back(transfer);
     }
 
+    /// Allocate the data of an [`IsoBuffer`], and the memory for low latency transfers of it.
+    pub(crate) fn allocate_iso(
+        &self,
+        len: usize,
+        packets: usize,
+    ) -> Option<(LowLatencyBuffer, Buffer)> {
+        let endpoint = self.inner.address;
+        LowLatencyBuffer::new(
+            &self.inner.interface,
+            Direction::from_address(endpoint),
+            len,
+            packets,
+        )
+        .inspect_err(|e| {
+            warn!("Failed to allocate low latency buffer of length {len} for endpoint {endpoint:02X}: {e:x}");
+        })
+        .ok()
+    }
+
     pub(crate) fn begin_iso(&mut self) {
         self.next_iso_frame = None;
     }
@@ -661,8 +680,12 @@ impl MacEndpoint {
             }
         };
 
+        let low_latency = transfer.low_latency_frames(&self.inner.interface, dir);
         let count = transfer.iso_frames.len() as u32;
-        debug!("Submit {count} packets on endpoint {endpoint:02X} at frame {start}");
+        debug!(
+            "Submit {count} packets on endpoint {endpoint:02X} at frame {start}, low latency: {}",
+            low_latency.is_some()
+        );
 
         let intf = self.inner.interface.interface.raw;
         let pipe_ref = self.inner.pipe_ref;
@@ -671,14 +694,27 @@ impl MacEndpoint {
         let callback = Some(iso_transfer_callback as _);
 
         self.submit_with(transfer, |refcon| unsafe {
-            match dir {
-                Direction::Out => call_iokit_function!(
+            // With an update frequency of 0, the frames are updated at the end of the transfer.
+            match (dir, low_latency) {
+                (Direction::Out, None) => call_iokit_function!(
                     intf,
                     WriteIsochPipeAsync(pipe_ref, buf, start, count, frames, callback, refcon)
                 ),
-                Direction::In => call_iokit_function!(
+                (Direction::In, None) => call_iokit_function!(
                     intf,
                     ReadIsochPipeAsync(pipe_ref, buf, start, count, frames, callback, refcon)
+                ),
+                (Direction::Out, Some(frames)) => call_iokit_function!(
+                    intf,
+                    LowLatencyWriteIsochPipeAsync(
+                        pipe_ref, buf, start, count, 0, frames, callback, refcon
+                    )
+                ),
+                (Direction::In, Some(frames)) => call_iokit_function!(
+                    intf,
+                    LowLatencyReadIsochPipeAsync(
+                        pipe_ref, buf, start, count, 0, frames, callback, refcon
+                    )
                 ),
             }
         });

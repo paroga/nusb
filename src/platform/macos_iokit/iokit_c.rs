@@ -61,6 +61,14 @@ pub(crate) const kIOUSBTransactionTimeout: c_int = SYS_IOKIT | SUB_IOKIT_USB | 0
 
 pub(crate) const kIOUSBFindInterfaceDontCare: UInt16 = 0xFFFF;
 
+// USBLowLatencyBufferType
+pub(crate) const kUSBLowLatencyWriteBuffer: UInt32 = 0;
+pub(crate) const kUSBLowLatencyReadBuffer: UInt32 = 1;
+pub(crate) const kUSBLowLatencyFrameListBuffer: UInt32 = 2;
+
+/// `frStatus` of the frames of a low latency transfer until they are completed
+pub(crate) const kUSBLowLatencyIsochTransferKey: IOReturn = 0x6c6c6974; // 'llit'
+
 //
 // Type aliases.
 //

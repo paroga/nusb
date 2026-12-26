@@ -932,6 +932,9 @@ impl<Dir: EndpointDirection> Endpoint<Isochronous, Dir> {
     ///
     /// Platform-specific notes:
     /// - Linux: the buffer is zero-copy if possible.
+    /// - macOS: the buffer is allocated for low latency transfers if possible, which are used unless
+    ///   it is submitted to another interface or with more packets. The interface remains in use
+    ///   until all of its buffers are dropped.
     /// - Windows: the buffer is registered with the endpoint, which remains in use until all of its
     ///   buffers are dropped. Submitting it to another endpoint registers it there instead.
     ///
@@ -945,6 +948,16 @@ impl<Dir: EndpointDirection> Endpoint<Isochronous, Dir> {
         {
             if let Ok(b) = self.backend.allocate(len) {
                 return IsoBuffer::new(b, packets, packet_len);
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            if let Some((low_latency, data)) = self.backend.allocate_iso(len, packets) {
+                return IsoBuffer {
+                    low_latency: Some(low_latency),
+                    ..IsoBuffer::new(data, packets, packet_len)
+                };
             }
         }
 

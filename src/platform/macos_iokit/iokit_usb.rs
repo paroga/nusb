@@ -339,6 +339,38 @@ impl IoKitInterface {
         }
     }
 
+    /// Allocate memory for low latency transfers, with one of the `kUSBLowLatency*Buffer` types.
+    pub(crate) fn low_latency_create_buffer(
+        &self,
+        len: usize,
+        buffer_type: u32,
+    ) -> Result<*mut std::ffi::c_void, IOReturn> {
+        let mut buffer = std::ptr::null_mut();
+        unsafe {
+            check_iokit_return(call_iokit_function!(
+                self.raw,
+                LowLatencyCreateBuffer(&mut buffer, len as _, buffer_type)
+            ))?;
+        }
+        if buffer.is_null() {
+            return Err(io_kit_sys::ret::kIOReturnNoMemory);
+        }
+        Ok(buffer)
+    }
+
+    /// SAFETY: `buffer` must be from `low_latency_create_buffer`, and not be used anymore.
+    pub(crate) unsafe fn low_latency_destroy_buffer(
+        &self,
+        buffer: *mut std::ffi::c_void,
+    ) -> Result<(), IOReturn> {
+        unsafe {
+            check_iokit_return(call_iokit_function!(
+                self.raw,
+                LowLatencyDestroyBuffer(buffer)
+            ))
+        }
+    }
+
     pub(crate) fn clear_pipe_stall_both_ends(&self, pipe_ref: u8) -> Result<(), IOReturn> {
         unsafe {
             check_iokit_return(call_iokit_function!(

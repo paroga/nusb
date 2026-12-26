@@ -1,8 +1,14 @@
-use std::mem::{self, ManuallyDrop};
+use std::{
+    mem::{self, ManuallyDrop},
+    sync::Arc,
+};
 
 use io_kit_sys::ret::{kIOReturnIsoTooOld, kIOReturnSuccess, IOReturn};
 
-use super::iokit_c::IOUSBIsocFrame;
+use super::{
+    iokit_c::{kUSBLowLatencyIsochTransferKey, IOUSBIsocFrame, IOUSBLowLatencyIsocFrame},
+    Interface, LowLatencyBuffer,
+};
 use crate::{
     transfer::{
         iso::IsoPacket, Allocator, Buffer, Completion, Direction, IsoBuffer, IsoCompletion,
@@ -16,16 +22,27 @@ pub struct TransferData {
     pub(super) requested_len: u32,
     pub(super) actual_len: u32,
     pub(super) status: IOReturn,
+    allocator: Allocator,
 
     /// The packets of an isochronous transfer
     packets: Vec<IsoPacket>,
     /// `packets` as passed to IOKit
     pub(super) iso_frames: Vec<IOUSBIsocFrame>,
+    /// Owns the memory of `buf`, if allocated with [`Allocator::LowLatency`]
+    low_latency: Option<LowLatencyBuffer>,
+    /// Whether the results are in `low_latency` instead of `iso_frames`
+    is_low_latency: bool,
 }
 
 impl Drop for TransferData {
     fn drop(&mut self) {
-        unsafe { drop(Vec::from_raw_parts(self.buf, 0, self.capacity as usize)) }
+        drop(Buffer {
+            ptr: self.buf,
+            len: 0,
+            requested_len: 0,
+            capacity: self.capacity,
+            allocator: self.allocator,
+        });
     }
 }
 
@@ -38,8 +55,11 @@ impl TransferData {
             requested_len: 0,
             actual_len: 0,
             status: kIOReturnSuccess,
+            allocator: Allocator::Default,
             packets: Vec::new(),
             iso_frames: Vec::new(),
+            low_latency: None,
+            is_low_latency: false,
         }
     }
 
@@ -49,6 +69,7 @@ impl TransferData {
         let buffer = ManuallyDrop::new(buffer);
         self.buf = buffer.ptr;
         self.capacity = buffer.capacity;
+        self.allocator = buffer.allocator;
         self.actual_len = 0;
         self.requested_len = match direction {
             Direction::Out => buffer.len,
@@ -57,7 +78,11 @@ impl TransferData {
     }
 
     pub fn put_iso_buffer(&mut self, buffer: IsoBuffer, direction: Direction) {
-        let IsoBuffer { data, packets, .. } = buffer;
+        let IsoBuffer {
+            low_latency,
+            data,
+            packets,
+        } = buffer;
         self.put_buffer(data, direction);
         self.iso_frames.clear();
         self.iso_frames
@@ -69,6 +94,22 @@ impl TransferData {
                 frActCount: 0,
             }));
         self.packets = packets;
+        self.low_latency = low_latency;
+        self.is_low_latency = false;
+    }
+
+    /// Prepare for a low latency transfer, if the buffer supports it.
+    pub fn low_latency_frames(
+        &mut self,
+        interface: &Arc<Interface>,
+        direction: Direction,
+    ) -> Option<*mut IOUSBLowLatencyIsocFrame> {
+        let low_latency = self
+            .low_latency
+            .as_mut()
+            .filter(|l| l.supports(interface, direction, self.iso_frames.len()))?;
+        self.is_low_latency = true;
+        Some(low_latency.set_frames(&self.iso_frames))
     }
 
     /// Whether IOKit supports the length of all packets.
@@ -98,7 +139,7 @@ impl TransferData {
             len,
             requested_len,
             capacity,
-            allocator: Allocator::Default,
+            allocator: mem::replace(&mut self.allocator, Allocator::Default),
         };
 
         Completion {
@@ -113,16 +154,32 @@ impl TransferData {
     pub unsafe fn take_iso_completion(&mut self, direction: Direction) -> IsoCompletion {
         let Completion { buffer, status, .. } = unsafe { self.take_completion(direction) };
         let mut packets = mem::take(&mut self.packets);
+        let low_latency = self.low_latency.take();
+        if let Some(l) = low_latency.as_ref().filter(|_| self.is_low_latency) {
+            for (f, r) in self
+                .iso_frames
+                .iter_mut()
+                .zip(unsafe { l.frames(packets.len()) })
+            {
+                f.frStatus = r.frStatus;
+                f.frActCount = r.frActCount;
+            }
+        }
         for (p, f) in packets.iter_mut().zip(&self.iso_frames) {
             p.actual_len = f.frActCount as u32;
+            let not_executed =
+                [kIOReturnIsoTooOld, kUSBLowLatencyIsochTransferKey].contains(&f.frStatus);
             p.status = match status {
                 // The transfer was rejected or cancelled before this packet.
-                Err(e) if f.frStatus == kIOReturnIsoTooOld => Err(e),
+                Err(e) if not_executed => Err(e),
                 _ => super::status_to_transfer_result(f.frStatus),
             };
         }
         IsoCompletion {
-            buffer: IsoBuffer::from_transfer(buffer, packets),
+            buffer: IsoBuffer {
+                low_latency,
+                ..IsoBuffer::from_transfer(buffer, packets)
+            },
             status,
         }
     }

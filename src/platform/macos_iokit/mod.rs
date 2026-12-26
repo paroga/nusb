@@ -23,6 +23,9 @@ mod iokit;
 mod iokit_c;
 mod iokit_usb;
 
+mod low_latency;
+pub(crate) use low_latency::LowLatencyBuffer;
+
 /// Device ID is the registry entry ID
 pub type DeviceId = u64;
 

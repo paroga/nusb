@@ -9,6 +9,9 @@ pub(crate) enum Allocator {
     Default,
     #[cfg(any(target_os = "linux", target_os = "android"))]
     Mmap,
+    /// Owned by the `LowLatencyBuffer` next to the buffer
+    #[cfg(target_os = "macos")]
+    LowLatency,
 }
 
 /// Buffer for bulk and interrupt transfers.
@@ -290,6 +293,8 @@ impl Drop for Buffer {
             Allocator::Mmap => unsafe {
                 rustix::mm::munmap(self.ptr as *mut _, self.capacity as usize).unwrap();
             },
+            #[cfg(target_os = "macos")]
+            Allocator::LowLatency => {}
         }
     }
 }

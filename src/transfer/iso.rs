@@ -27,6 +27,9 @@ pub struct IsoBuffer {
     // Dropped before `data`, which must not be freed while registered.
     #[cfg(target_os = "windows")]
     pub(crate) registration: Result<crate::platform::IsoRegistration, TransferError>,
+    /// The owner of the memory of `data`, if it's allocated for low latency transfers.
+    #[cfg(target_os = "macos")]
+    pub(crate) low_latency: Option<crate::platform::LowLatencyBuffer>,
     /// The space of all packets, without gaps. Always initialized up to its capacity, and `len` and
     /// `requested_len` are the sum of the `requested_len` of the packets.
     pub(crate) data: Buffer,
@@ -48,6 +51,8 @@ impl IsoBuffer {
         IsoBuffer {
             #[cfg(target_os = "windows")]
             registration: Err(TransferError::InvalidArgument), // replaced by the caller
+            #[cfg(target_os = "macos")]
+            low_latency: None, // replaced by the caller
             data,
             packets,
         }
