@@ -7,22 +7,44 @@ use web_sys::{
     UsbIsochronousOutTransferPacket, UsbIsochronousOutTransferResult,
 };
 
-use crate::transfer::{Direction, IsoBuffer, IsoCompletion, TransferError};
+use crate::transfer::{iso::IsoPacket, Direction, IsoBuffer, IsoCompletion, TransferError};
 
 use super::{device::Pending, webusb_status_to_nusb_transfer_error};
 
-pub(super) fn submit_iso(device: &UsbDevice, address: u8, buffer: IsoBuffer) -> Pending {
+/// The packet lengths of the last transfer as JS numbers, as they are usually the same.
+#[derive(Default)]
+pub(super) struct PacketLens {
+    lens: Vec<u32>,
+    js_lens: Vec<Number>,
+}
+
+impl PacketLens {
+    fn update(&mut self, packets: &[IsoPacket]) -> &[Number] {
+        let lens = packets.iter().map(|p| p.requested_len);
+        if !lens.clone().eq(self.lens.iter().copied()) {
+            self.lens.clear();
+            self.lens.extend(lens.clone());
+            self.js_lens.clear();
+            self.js_lens.extend(lens.map(Number::from));
+        }
+        &self.js_lens
+    }
+}
+
+pub(super) fn submit_iso(
+    device: &UsbDevice,
+    address: u8,
+    buffer: IsoBuffer,
+    lens: &mut PacketLens,
+) -> Pending {
     let IsoBuffer { data, packets, .. } = buffer;
     let direction = Direction::from_address(address);
     let endpoint_number = address & 0x7f;
-    let js_lens: Vec<Number> = packets
-        .iter()
-        .map(|p| Number::from(p.requested_len))
-        .collect();
+    let js_lens = lens.update(&packets);
 
     let promise = match direction {
         Direction::In => Ok(device
-            .isochronous_transfer_in(endpoint_number, &js_lens)
+            .isochronous_transfer_in(endpoint_number, js_lens)
             .unchecked_into()),
         Direction::Out => {
             let array = Uint8Array::from(&data[..]);
@@ -30,7 +52,7 @@ pub(super) fn submit_iso(device: &UsbDevice, address: u8, buffer: IsoBuffer) -> 
                 .isochronous_transfer_out_with_buffer_source(
                     endpoint_number,
                     array.unchecked_ref(),
-                    &js_lens,
+                    js_lens,
                 )
                 .map(|p| p.unchecked_into())
         }
@@ -172,9 +194,10 @@ mod tests {
             ]});",
         );
         let mut buffer = iso_buffer(4, 4);
+        let mut lens = PacketLens::default();
         // Also when reusing the buffer
         for _ in 0..2 {
-            let pending = submit_iso(&device, 0x81, buffer);
+            let pending = submit_iso(&device, 0x81, buffer, &mut lens);
             let c = complete(pending).await;
             assert_eq!(c.status, Ok(()));
             assert_eq!(
@@ -209,7 +232,13 @@ mod tests {
                     ]}});"
                 ),
             );
-            let c = complete(submit_iso(&device, 0x81, iso_buffer(2, 4))).await;
+            let c = complete(submit_iso(
+                &device,
+                0x81,
+                iso_buffer(2, 4),
+                &mut PacketLens::default(),
+            ))
+            .await;
             let expected = [first..first + 3, second..second + 2];
             for (p, bytes) in c.buffer.packets().zip(expected) {
                 assert!(p.unwrap().iter().copied().eq(bytes.map(|i| i + 1)));
@@ -233,7 +262,7 @@ mod tests {
         for (p, data) in buffer.packets_mut().zip([&[1, 2][..], &[], &[3]]) {
             p.copy_from_slice(data);
         }
-        let pending = submit_iso(&device, 0x01, buffer);
+        let pending = submit_iso(&device, 0x01, buffer, &mut PacketLens::default());
         let c = complete(pending).await;
         assert_eq!(c.status, Ok(()));
         assert_eq!(
@@ -253,7 +282,12 @@ mod tests {
             "",
             "return Promise.reject(new DOMException('', 'NetworkError'));",
         );
-        let pending = submit_iso(&rejected, 0x81, iso_buffer(2, 4));
+        let pending = submit_iso(
+            &rejected,
+            0x81,
+            iso_buffer(2, 4),
+            &mut PacketLens::default(),
+        );
         let c = complete(pending).await;
         assert_eq!(c.status, Err(TransferError::Disconnected));
         assert!(c
@@ -262,9 +296,23 @@ mod tests {
             .all(|p| p == Err(TransferError::Disconnected)));
 
         let throws = device("isochronousTransferOut", "", "throw new TypeError();");
-        let pending = submit_iso(&throws, 0x01, iso_buffer(2, 4));
+        let pending = submit_iso(&throws, 0x01, iso_buffer(2, 4), &mut PacketLens::default());
         let c = complete(pending).await;
         assert_eq!(c.status, Err(TransferError::Fault));
         assert!(c.buffer.packets().all(|p| p == Err(TransferError::Fault)));
+    }
+
+    #[wasm_bindgen_test]
+    fn packet_lens() {
+        let mut lens = PacketLens::default();
+        let mut buffer = iso_buffer(4, 4);
+        for expected in [&[4, 4, 4, 4][..], &[4, 4, 4, 4], &[4, 3, 4], &[4, 3]] {
+            buffer.set_packet_lens(expected.iter().copied());
+            let js_lens = lens.update(&buffer.packets);
+            assert!(js_lens
+                .iter()
+                .map(|n| n.value_of() as usize)
+                .eq(expected.iter().copied()));
+        }
     }
 }

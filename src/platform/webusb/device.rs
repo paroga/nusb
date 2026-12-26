@@ -32,7 +32,7 @@ use crate::{
 };
 
 use super::{
-    iso::{complete_iso, submit_iso},
+    iso::{complete_iso, submit_iso, PacketLens},
     js_value_to_error, js_value_to_transfer_error, webusb_status_to_nusb_transfer_error, WebFuture,
 };
 
@@ -377,6 +377,7 @@ impl WebusbInterface {
             }),
             max_packet_size,
             pending: VecDeque::new(),
+            iso_packet_lens: PacketLens::default(),
         })
     }
 
@@ -454,6 +455,8 @@ pub(crate) struct WebusbEndpoint {
 
     /// A queue of pending transfers, expected to complete in order.
     pending: VecDeque<Pending>,
+
+    iso_packet_lens: PacketLens,
 }
 
 struct EndpointInner {
@@ -512,6 +515,7 @@ impl WebusbEndpoint {
             &self.inner.interface.device.device,
             self.inner.address,
             buffer,
+            &mut self.iso_packet_lens,
         ));
     }
 
